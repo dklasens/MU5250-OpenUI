@@ -81,33 +81,32 @@ included in this repository or release.
 
 ### Desktop installer (recommended)
 
-Windows and macOS users can install, repair, or update the complete stack with
-the native **Open U60 Pro Installer** from [GitHub Releases](https://github.com/dklasens/MU5250-OpenUI/releases/latest). It has a guided
-interface, bundles ADB, selects only compatible ZTE MU5250 devices, and requires
-no terminal or language runtimes. Packages are available for macOS 15+ Apple Silicon
-and Intel (`.dmg` / `.app.zip`) and Windows x64 (MSI, setup EXE or portable ZIP).
-The installer downloads checksum-verified agent/dashboard assets; verified
-offline bundles can also be reused. Windows may require a compatible USB driver
-and the built-in OpenSSH Client. The v2.5 Mac apps are ad-hoc signed, not
-Apple-notarized; Windows packages are unsigned. See [`installer/README.md`](installer/README.md).
+Download **Open U60 Pro Installer** from [GitHub Releases](https://github.com/dklasens/MU5250-OpenUI/releases/latest).
+Choose the **Apple Silicon DMG**, **Intel DMG** (macOS 15+) or **Windows x64 Setup EXE**.
+Check the release notes for signing status. Windows needs OpenSSH Client and may
+need a modem USB driver. The app includes ADB and downloads the software for you.
 
-For a locked modem, enter its router admin password and the **backup-key suffix**.
-The backup key/suffix is available in the
-[upstream unlock discussion, issue #8](https://github.com/jesther-ai/open-u60-pro/issues/8).
-Use the suffix appropriate to the device firmware; v2.5 requires this input and
-does not bundle the key. The dashboard password is chosen separately during
-installation, with an optional six-digit PIN.
+**Updating an existing modem?** Use the computer that set it up. Join the modem
+network, select **Check device**, review the versions and select **Update**.
+Existing dashboard passwords and PIN settings are kept by default. If you are
+already up to date, close the app unless you want to repair the installation.
 
-Start with **Check device**, then review the model, firmware and release before
-installing. Updates preserve existing dashboard passwords and PIN settings by
-default; changing either is explicit. The installer provides native folder
-browsing, an **Open dashboard** action and guided recovery after an interrupted
-deployment. See the [v2.5 wireframes](docs/INSTALLER-WIREFRAMES.md).
+**First installation**
 
-Deployment checks device identity, firmware,
-storage and artifacts before activation, retains recovery snapshots, and verifies
-key-only SSH access. Failed deployments attempt snapshot recovery; retain the
-reported recovery files until the installation has been checked.
+1. Join the modem Wi-Fi and connect a USB data cable. Keep both connected.
+2. For a locked modem, enter its stock router admin password and the firmware-specific
+   **backup-key suffix** from [the upstream discussion](https://github.com/jesther-ai/open-u60-pro/issues/8).
+   The installer does not include this key. Choose a separate dashboard password
+   and an optional six-digit PIN.
+3. Select **Check device**. Review the firmware, software version and changes.
+   Installation configures key-only SSH and disables automatic firmware updates.
+4. Select **Install** and confirm the restore when prompted. Expect a temporary
+   disconnection during reboot. Rejoin the modem Wi-Fi if needed and leave the
+   app open through verification.
+5. Select **Open dashboard**.
+
+See the [illustrated walkthrough](docs/INSTALLER-WIREFRAMES.md) or the
+[installer guide](installer/README.md) for offline files, troubleshooting and recovery.
 
 ### Terminal flow
 
@@ -120,12 +119,14 @@ The source dashboard build requires Node.js `^20.19.0 || >=22.12.0` and npm;
 native desktop installer uses prebuilt assets and does not require Node.js.
 
 ```sh
-python3 scripts/zunlock.py --dry-run  # validate backup preparation before unlocking
-python3 scripts/zunlock.py     # 1. unlock → adbd (config backup/restore route)
-bash setup.sh                  # 2. download or build, then install the agent
-bash scripts/zharden.sh        # 3. SSH, rc.local cleanup, dashboard :8080, FOTA off
-bash deploy-dashboard.sh       # 4. build + push the web UI
+ZTE_DRY_RUN=1 bash setup.sh    # optional checks before making changes
+bash setup.sh                  # unlock if needed, agent, helper, SSH and server
+bash deploy-dashboard.sh       # build and deploy the web interface
 ```
+
+Use the hidden prompts. Setup installs the agent and configures key-only SSH,
+disables automatic firmware updates and prepares the dashboard server.
+The individual unlock and hardening tools are for separate recovery work.
 
 Full instructions, requirements (backup-key suffix), updates and post-FOTA
 recovery: **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**.

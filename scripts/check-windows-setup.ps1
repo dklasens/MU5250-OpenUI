@@ -1,9 +1,18 @@
 $ErrorActionPreference = 'Stop'
 $setup = Get-ChildItem 'target/release/bundle/nsis/*-setup.exe' | Select-Object -First 1
 if (-not $setup) { throw 'Windows setup package missing.' }
-$signature = Get-AuthenticodeSignature $setup.FullName
-if ($env:U60_SIGNING_THUMBPRINT -and $signature.Status -ne 'Valid') { throw 'Setup signature verification failed.' }
-if (-not $env:U60_SIGNING_THUMBPRINT -and $signature.Status -ne 'NotSigned') { throw 'Unexpected setup signing state.' }
+function Assert-InstallerSignature([string]$Path) {
+    $signature = Get-AuthenticodeSignature -FilePath $Path
+    if ($env:U60_SIGNING_THUMBPRINT) {
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $env:U60_SIGNING_THUMBPRINT) {
+            throw "Publisher signature verification failed for $Path."
+        }
+    } elseif ($signature.Status -ne 'NotSigned') {
+        throw "Unexpected signing state for $Path."
+    }
+}
+Assert-InstallerSignature $setup.FullName
+Assert-InstallerSignature (Join-Path $env:RUNNER_TEMP 'portable extraction/Open U60 Pro Installer.exe')
 $destination = Join-Path $env:RUNNER_TEMP 'U60 setup smoke'
 # NSIS requires /D to be last and treats the remainder as the destination.
 $process = Start-Process -FilePath $setup.FullName -ArgumentList "/S /D=$destination" -PassThru
@@ -11,6 +20,7 @@ if (-not $process.WaitForExit(120000)) { $process.Kill(); throw 'Setup timed out
 if ($process.ExitCode -ne 0) { throw "Setup failed with exit $($process.ExitCode)." }
 $exe = Get-ChildItem "$destination/*.exe" | Where-Object { $_.Name -notmatch 'uninstall' } | Select-Object -First 1
 if (-not $exe) { throw 'Installed application executable missing.' }
+Assert-InstallerSignature $exe.FullName
 python scripts/check-installer-package.py --windows-exe $exe.FullName
 if ($LASTEXITCODE -ne 0) { throw 'Installed application startup check failed.' }
 $uninstaller = Get-ChildItem "$destination/*uninstall*.exe" | Select-Object -First 1
@@ -25,6 +35,7 @@ if (Test-Path $exe.FullName) { throw 'NSIS uninstall did not remove the applicat
 
 $msi = Get-ChildItem 'target/release/bundle/msi/*.msi' | Select-Object -First 1
 if (-not $msi) { throw 'MSI package missing.' }
+Assert-InstallerSignature $msi.FullName
 # Tauri's MSI intentionally reuses the NSIS path retained in HKCU. Exercise that
 # migration using the same directory, rather than assuming INSTALLDIR overrides it.
 $msiDestination = $destination
@@ -37,6 +48,7 @@ if ($installMsi.ExitCode -notin @(0, 3010)) {
 }
 $msiExe = Get-ChildItem "$msiDestination/*.exe" | Select-Object -First 1
 if (-not $msiExe) { throw 'MSI application executable missing.' }
+Assert-InstallerSignature $msiExe.FullName
 python scripts/check-installer-package.py --windows-exe $msiExe.FullName
 if ($LASTEXITCODE -ne 0) { throw 'MSI application startup check failed.' }
 $removeMsi = Start-Process msiexec.exe -ArgumentList "/x `"$($msi.FullName)`" /qn /norestart" -PassThru

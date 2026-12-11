@@ -8,10 +8,10 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }))
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(async () => '/sample/bundle') }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async (name, callback) => { bridge.handlers.set(name, callback); return () => bridge.handlers.delete(name) }) }))
 const detected = (mode = 'ssh', operation = 'update') => ({ detectionId: 'sample-plan', gateway: '192.168.0.1', adbPath: null, adbDevices: [], selectedAdbSerial: null, selectionRequired: false, mode, operation, services: { web: true, agent: operation === 'update', ssh: mode === 'ssh', adb: mode === 'adb' }, connectionSummary: 'Sample MU5250', planSummary: 'Check before installing', ready: true, problems: [] })
-const preview = { result: 'dryRun', title: 'Checks passed', message: 'Ready', operation: 'update', deviceModel: 'Sample MU5250', firmware: 'Sample firmware', release: 'v2.4', dashboardUrl: null, apiUrl: null, sshAddress: null, diagnosticPath: null }
+const preview = { result: 'dryRun', title: 'Checks passed', message: 'Ready', operation: 'update', deviceModel: 'Sample MU5250', firmware: 'Sample firmware', release: 'v2.5.1', installedRelease: 'v2.5', source: 'GitHub release', upToDate: false, dashboardUrl: null, apiUrl: null, sshAddress: null, diagnosticPath: null }
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>((r) => { resolve = r }); return { promise, resolve } }
 async function ready() { await screen.findByText('Sample MU5250'); await waitFor(() => expect(bridge.handlers.has('installer-close-blocked')).toBe(true)) }
-async function check() { fireEvent.click(screen.getByRole('button', { name: 'Check device' })); await screen.findByRole('button', { name: '3. Update' }) }
+async function check() { fireEvent.click(screen.getByRole('button', { name: 'Check device' })); await screen.findByRole('button', { name: 'Update' }) }
 beforeEach(() => {
   bridge.handlers.clear(); bridge.invoke.mockReset()
   bridge.invoke.mockImplementation(async (command) => command === 'detect_device' ? detected() : command === 'run_install' ? preview : undefined)
@@ -39,7 +39,7 @@ describe('installer workflow', () => {
     let call = bridge.invoke.mock.calls.find(([command]) => command === 'run_install')!
     expect(call[1].request).toMatchObject({ dryRun: true, passwordAction: 'keep', pinAction: 'keep', agentPassword: '', agentPin: '', rebootAfter: false })
     bridge.invoke.mockImplementation(async (command) => command === 'run_install' ? { ...preview, result: 'success', dashboardUrl: 'http://192.168.0.1:8080' } : undefined)
-    fireEvent.click(screen.getByRole('button', { name: '3. Update' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Update' }))
     await screen.findByRole('button', { name: 'Open dashboard' })
     call = bridge.invoke.mock.calls.filter(([command]) => command === 'run_install').at(-1)!
     expect(call[1].request.dryRun).toBe(false)
@@ -48,8 +48,9 @@ describe('installer workflow', () => {
   })
   it('invalidates a successful check after PIN settings change', async () => {
     render(<App />); await ready(); await check()
+    fireEvent.click(screen.getByRole('button', { name: 'Edit settings' }))
     fireEvent.change(screen.getByLabelText('PIN action'), { target: { value: 'remove' } })
-    expect(screen.queryByRole('button', { name: '3. Update' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Update' })).toBeNull()
     expect(screen.getByRole('button', { name: 'Check device' })).toBeTruthy()
   })
   it('retains locked-device reboot intent and only confirms after the native preparation event', async () => {
@@ -58,8 +59,8 @@ describe('installer workflow', () => {
     render(<App />); await ready()
     for (const label of ['Router admin password', 'Backup-key suffix', 'Dashboard password', 'Confirm dashboard password']) fireEvent.change(screen.getByLabelText(label), { target: { value: 'sample-input' } })
     fireEvent.click(screen.getByRole('button', { name: 'Check device' }))
-    await screen.findByRole('button', { name: '3. Install' })
-    fireEvent.click(screen.getByRole('button', { name: '3. Install' }))
+    await screen.findByRole('button', { name: 'Install' })
+    fireEvent.click(screen.getByRole('button', { name: 'Install' }))
     expect(screen.queryByRole('dialog')).toBeNull()
     const call = bridge.invoke.mock.calls.filter(([command]) => command === 'run_install').at(-1)!
     expect(call[1].request).toMatchObject({ rebootAfter: true, dryRun: false })
@@ -103,10 +104,75 @@ describe('installer workflow', () => {
   })
   it('opens a native bundle picker and invalidates the checked configuration', async () => {
     render(<App />); await ready(); await check()
+    fireEvent.click(screen.getByRole('button', { name: 'Edit settings' }))
     fireEvent.click(screen.getByText('Offline bundle and diagnostics'))
     fireEvent.click(screen.getByRole('button', { name: 'Browse…' }))
     await waitFor(() => expect((screen.getByLabelText(/Offline bundle directory/) as HTMLInputElement).value).toBe('/sample/bundle'))
-    expect(screen.queryByRole('button', { name: '3. Update' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Update' })).toBeNull()
   })
 
+
+  it('explains missing prerequisites without opening details', async () => {
+    bridge.invoke.mockImplementation(async command => command === 'detect_device'
+      ? { ...detected(), problems: ['Enable OpenSSH Client in Optional features'], ready: false } : undefined)
+    render(<App />); await ready()
+    expect(screen.getByRole('alert').textContent).toContain('Enable OpenSSH')
+    expect(screen.getByRole('alert').closest('details')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Detect again' })).toBeTruthy()
+    expect(screen.queryByLabelText('PIN action')).toBeNull()
+  })
+
+  it('requires a decision when the installed version is unknown', async () => {
+    bridge.invoke.mockImplementation(async command => command === 'detect_device' ? detected() : command === 'run_install' ? { ...preview, installedRelease: null } : undefined)
+    render(<App />); await ready(); await check()
+    const apply = screen.getByRole('button', { name: 'Update' }) as HTMLButtonElement
+    expect(apply.disabled).toBe(true)
+    expect(screen.getByText(/disable automatic modem firmware updates/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('checkbox', { name: /installed version is unknown/ }))
+    expect(apply.disabled).toBe(false)
+  })
+
+  it('offers repair for an existing current release', async () => {
+    bridge.invoke.mockImplementation(async command => command === 'detect_device' ? detected() : command === 'run_install' ? { ...preview, upToDate: true, installedRelease: preview.release } : undefined)
+    render(<App />); await ready()
+    fireEvent.click(screen.getByRole('button', { name: 'Check device' }))
+    await screen.findByRole('button', { name: 'Repair' })
+    expect(screen.getByText(/Up to date/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Update' })).toBeNull()
+  })
+
+  it('clears and masks the form on gateway changes and after completion', async () => {
+    bridge.invoke.mockImplementation(async (command, args) => command === 'detect_device' ? detected('unlock', 'install') :
+      command === 'run_install' ? { ...preview, result: args.request.dryRun ? 'dryRun' : 'success' } : undefined)
+    render(<App />); await ready()
+    const fields = ['Router admin password', 'Backup-key suffix', 'Dashboard password', 'Confirm dashboard password']
+    for (const finish of [false, true]) {
+      for (const field of fields) fireEvent.change(screen.getByLabelText(field), { target: { value: 'sample only' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Show credentials' }))
+      if (finish) {
+        fireEvent.click(screen.getByRole('button', { name: 'Check device' }))
+        fireEvent.click(await screen.findByRole('button', { name: 'Install' }))
+        fireEvent.click(await screen.findByRole('button', { name: 'Done' }))
+      } else {
+        fireEvent.change(screen.getByLabelText('Device address'), { target: { value: '192.0.2.1' } })
+      }
+      fireEvent.click(screen.getByRole('button', { name: 'Detect' }))
+      await ready()
+      for (const field of fields) {
+        const input = screen.getByLabelText(field) as HTMLInputElement
+        expect(input.type).toBe('password')
+        expect(input.value).toBe('')
+      }
+    }
+  })
+
+  it('drops hidden inputs before invoking the native check', async () => {
+    render(<App />); await ready()
+    fireEvent.change(screen.getByLabelText('Password action'), { target: { value: 'replace' } })
+    fireEvent.change(screen.getByLabelText('Dashboard password'), { target: { value: 'unused' } })
+    fireEvent.change(screen.getByLabelText('Password action'), { target: { value: 'keep' } })
+    await check()
+    const call = bridge.invoke.mock.calls.find(([command]) => command === 'run_install')!
+    expect(call[1].request).toMatchObject({ agentPassword: '', agentPasswordConfirmation: '', routerPassword: '', backupSuffix: '' })
+  })
 })

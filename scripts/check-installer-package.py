@@ -19,6 +19,7 @@ def check(app=None, windows_exe=None):
         assert info['LSMinimumSystemVersion'] == '15.0'
         subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
         if os.environ.get('APPLE_SIGNING_IDENTITY'):
+            subprocess.run(['xcrun', 'stapler', 'validate', str(app)], check=True)
             subprocess.run(['spctl', '--assess', '--type', 'execute', '--verbose', str(app)], check=True)
         executable = app / 'Contents/MacOS' / info['CFBundleExecutable']
         resources = app / 'Contents/Resources/platform-tools'

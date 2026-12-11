@@ -22,13 +22,25 @@ use model::{
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
+struct CheckedPlan {
+    settings: [u8; 32],
+    outcome: InstallOutcome,
+}
+
+fn settings_digest(request: &InstallRequest) -> Result<[u8; 32], InstallerError> {
+    use sha2::{Digest, Sha256};
+    let mut settings = request.clone();
+    settings.dry_run = false;
+    let bytes = serde_json::to_vec(&settings)
+        .map_err(|e| InstallerError::internal("checking settings", e))?;
+    Ok(Sha256::digest(bytes).into())
+}
+
 #[derive(Default)]
 struct InstallerState {
     detection: Mutex<Option<DetectionSnapshot>>,
     control: Arc<control::Control>,
-    checked: Mutex<Option<InstallRequest>>,
-    checked_release: Mutex<Option<String>>,
-    checked_identity: Mutex<Option<identity::Identity>>,
+    checked: Mutex<Option<CheckedPlan>>,
     detection_generation: AtomicU64,
     dashboard_url: Mutex<Option<String>>,
     startup_check: Option<std::path::PathBuf>,
@@ -224,15 +236,7 @@ fn validate_install_request(
         return Err(InstallerError::new(
             "Device detection is out of date",
             "Detect the modem again before continuing.",
-            format!(
-                "Request detection/address/serial: {:?}/{:?}/{:?}; current: {:?}/{:?}/{:?}",
-                request.detection_id,
-                request.gateway,
-                request.adb_serial,
-                snapshot.id,
-                snapshot.gateway,
-                snapshot.adb_serial,
-            ),
+            "The selected device or address no longer matches the checked connection.",
         ));
     }
     if !snapshot.ready || snapshot.mode.is_none() || snapshot.operation.is_none() {
@@ -324,45 +328,27 @@ async fn run_install(
             )
         })?;
     validate_install_request(&request, &snapshot)?;
-    let mut checked_request = request.clone();
-    checked_request.dry_run = false;
-    if !request.dry_run
-        && state
-            .checked
-            .lock()
-            .map_err(|_| InstallerError::internal("loading check", "state lock poisoned"))?
-            .as_ref()
-            != Some(&checked_request)
-    {
-        return Err(InstallerError::new(
-            "Check these settings before installing",
-            "Run Check device again after changing installation settings.",
-            "No matching successful check exists.",
-        ));
-    }
-    if !request.dry_run {
-        snapshot.identity = state
-            .checked_identity
-            .lock()
-            .map_err(|_| {
-                InstallerError::internal("loading checked identity", "state lock poisoned")
-            })?
-            .clone();
-    }
+    let settings = settings_digest(&request)?;
+    let previous = state
+        .checked
+        .lock()
+        .map_err(|_| InstallerError::internal("loading check", "state lock poisoned"))?
+        .take();
     let dry_run = request.dry_run;
-    let worker_control = state.control.clone();
-
-    let pinned_release = if dry_run {
+    let pinned = if dry_run {
         None
     } else {
-        state
-            .checked_release
-            .lock()
-            .map_err(|_| {
-                InstallerError::internal("loading checked release", "state lock poisoned")
-            })?
-            .clone()
+        let plan = previous.filter(|p| p.settings == settings).ok_or_else(|| {
+            InstallerError::new(
+                "Check these settings before installing",
+                "Run Check device again after changing installation settings.",
+                "No matching successful check exists.",
+            )
+        })?;
+        snapshot.identity = plan.outcome.verified_identity.clone();
+        Some(plan.outcome)
     };
+    let worker_control = state.control.clone();
     let diagnostic_mode = request.diagnostic_mode;
     let worker_app = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
@@ -372,7 +358,7 @@ async fn run_install(
             .map_err(|error| InstallerError::internal("creating the temporary workspace", error))?;
         let work = temporary.path().to_owned();
         let reporter = deploy::Reporter::new(worker_app, worker_control);
-        let result = deploy::perform_install(request, snapshot, &work, reporter, pinned_release);
+        let result = deploy::perform_install(request, snapshot, &work, reporter, pinned);
         let diagnostic_path = diagnostic_mode.then(|| temporary.keep().display().to_string());
         match result {
             Ok(mut outcome) => {
@@ -387,15 +373,6 @@ async fn run_install(
     })
     .await
     .map_err(|error| InstallerError::internal("waiting for installation", error))?;
-    *state
-        .checked
-        .lock()
-        .map_err(|_| InstallerError::internal("saving check", "state lock poisoned"))? =
-        if dry_run && result.is_ok() {
-            Some(checked_request)
-        } else {
-            None
-        };
     if !dry_run {
         *state
             .detection
@@ -404,12 +381,16 @@ async fn run_install(
             None;
     }
     if let Ok(outcome) = &result {
-        *state.checked_identity.lock().map_err(|_| {
-            InstallerError::internal("saving checked identity", "state lock poisoned")
-        })? = outcome.verified_identity.clone();
-        *state.checked_release.lock().map_err(|_| {
-            InstallerError::internal("saving checked release", "state lock poisoned")
-        })? = Some(outcome.release.clone());
+        if dry_run {
+            *state
+                .checked
+                .lock()
+                .map_err(|_| InstallerError::internal("saving check", "state lock poisoned"))? =
+                Some(CheckedPlan {
+                    settings,
+                    outcome: outcome.clone(),
+                });
+        }
         if outcome.result == "success" {
             *state.dashboard_url.lock().map_err(|_| {
                 InstallerError::internal("saving dashboard address", "state lock poisoned")
@@ -492,6 +473,19 @@ mod tests {
             ready: true,
         }
     }
+    #[test]
+    fn review_matches_only_the_same_settings_and_device() {
+        let mut request = model::sample_request();
+        let checked = settings_digest(&request).unwrap();
+        request.dry_run = !request.dry_run;
+        assert_eq!(checked, settings_digest(&request).unwrap());
+        request.detection_id.push('x');
+        assert_ne!(checked, settings_digest(&request).unwrap());
+        request.detection_id.pop();
+        request.agent_password.push('x');
+        assert_ne!(checked, settings_digest(&request).unwrap());
+    }
+
     #[test]
     fn package_startup_mode_disables_modem_operations() {
         let state = InstallerState {

@@ -476,7 +476,7 @@ fn fetch_release_assets(
         }
     };
     reporter.log(format!("[*] Using release {}", release.tag));
-    reporter.log("[*] Downloading release checksums…");
+    reporter.log("[*] Reading release checksums…");
     let sums_bytes = fetch(
         "sha256sums.txt",
         release
@@ -504,7 +504,7 @@ fn fetch_release_assets(
                 format!("sha256sums.txt has no entry for {name}"),
             )
         })?;
-        reporter.log(format!("[*] Downloading {name}…"));
+        reporter.log(format!("[*] Preparing {name}…"));
         let path = work.join(name);
         let bytes = fetch(
             name,
@@ -535,7 +535,7 @@ fn fetch_release_assets(
         ("uhttpd", DASHBOARD_HTTPD_URL, DASHBOARD_HTTPD_SHA256),
     ] {
         reporter.log(format!(
-            "[*] Downloading and verifying {name} before deployment…"
+            "[*] Preparing and verifying {name} before deployment…"
         ));
         let ipk = fetch(&format!("{name}.ipk"), url)?;
         verify_pinned_download(&ipk, checksum, name)?;
@@ -1195,12 +1195,19 @@ fn write_manifest(
     channel.shell(&format!("set -e\ntest \"$(sha256sum /data/open-u60-manifest.json.new | awk '{{print $1}}')\" = {checksum}\nchmod 600 /data/open-u60-manifest.json.new\nmv /data/open-u60-manifest.json.new /data/open-u60-manifest.json\nsync"), true).map(|_| ())
 }
 
+fn installed_tag(manifest: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(manifest).ok()?;
+    let tag = value.get("release")?.as_str()?;
+    crate::bundle::version(tag)?;
+    Some(tag.to_owned())
+}
+
 pub fn perform_install(
     request: InstallRequest,
     snapshot: crate::model::DetectionSnapshot,
     work: &Path,
     reporter: Reporter,
-    pinned_release: Option<String>,
+    pinned: Option<InstallOutcome>,
 ) -> Result<InstallOutcome, InstallerError> {
     let mode = snapshot
         .mode
@@ -1219,29 +1226,37 @@ pub fn perform_install(
     ));
     reporter.log(format!("[*] Temporary workspace: {}", work.display()));
 
-    reporter.active(
-        "prepare",
-        "Downloading and verifying the complete installation bundle…",
-    );
+    reporter.active("prepare", "Preparing and verifying the installation files…");
     let explicit_offline = request
         .bundle_path
         .as_deref()
         .filter(|path| !path.trim().is_empty())
         .map(Path::new);
-    let mut cached = None;
+    let pinned_release = pinned.as_ref().map(|p| p.release.as_str());
+    // A checked cached bundle can be applied without another network round trip.
+    let mut cached = pinned_release
+        .filter(|_| explicit_offline.is_none())
+        .and_then(|tag| crate::bundle::find_cached(Some(tag)));
+    let mut fallback = false;
     let release = if let Some(path) = explicit_offline {
         ReleaseAssets {
             tag: crate::bundle::load(path)?,
             urls: HashMap::new(),
         }
+    } else if let Some(path) = &cached {
+        ReleaseAssets {
+            tag: crate::bundle::load(path)?,
+            urls: HashMap::new(),
+        }
     } else {
-        match latest_release(pinned_release.as_deref()) {
+        match latest_release(pinned_release) {
             Ok(release) => {
                 cached = crate::bundle::find_cached(Some(&release.tag));
                 release
             }
             Err(error) => {
-                cached = crate::bundle::find_cached(pinned_release.as_deref());
+                fallback = true;
+                cached = crate::bundle::find_cached(pinned_release);
                 if let Some(path) = &cached {
                     reporter.log("[+] Using a previously verified offline bundle; release lookup is unavailable");
                     ReleaseAssets {
@@ -1254,10 +1269,7 @@ pub fn perform_install(
             }
         }
     };
-    if pinned_release
-        .as_ref()
-        .is_some_and(|tag| tag != &release.tag)
-    {
+    if pinned_release.is_some_and(|tag| tag != release.tag) {
         return Err(InstallerError::new(
             "The selected release changed",
             "Check the new bundle before installing.",
@@ -1269,6 +1281,25 @@ pub fn perform_install(
         reporter.log("[+] Reusing cached files after checksum verification");
     }
     let files = fetch_release_assets(&release, work, &reporter, offline)?;
+    let source = if let Some(review) = &pinned {
+        review.source
+    } else if explicit_offline.is_some() {
+        "Selected offline folder"
+    } else if fallback {
+        "Cached files · latest release unavailable"
+    } else if cached.is_some() {
+        "Verified cache · checked online"
+    } else {
+        "GitHub release"
+    };
+    let payload = crate::bundle::fingerprint(work)?;
+    if pinned.as_ref().is_some_and(|plan| plan.payload != payload) {
+        return Err(InstallerError::new(
+            "Installation files changed",
+            "Check the files again before installing.",
+            "The selected files differ from the verified preview.",
+        ));
+    }
     if offline.is_none() {
         let saved = crate::bundle::export(work, &release.tag)?;
         reporter.log(format!(
@@ -1312,7 +1343,7 @@ pub fn perform_install(
                     reporter.step(step, "skipped", "Not run during a dry run");
                 }
                 return Ok(InstallOutcome {
-                    result: "dryRun".into(),
+                    result: "dryRun".into(), source, installed_release: None, up_to_date: false, payload,
                     verified_identity: Some(unlocked_identity.clone()),
                     device_model: unlocked_identity.model.clone(), firmware: unlocked_identity.firmware.clone(), release: release.tag.clone(),
                     title: "Dry run completed safely".into(),
@@ -1374,6 +1405,25 @@ pub fn perform_install(
         channel.name()
     ));
 
+    let manifest = channel.shell("if [ -f /data/open-u60-manifest.json ]; then head -c 65536 /data/open-u60-manifest.json; fi", true)?;
+    let installed_release = installed_tag(&manifest);
+    let up_to_date = crate::bundle::compare_installed(installed_release.as_deref(), &release.tag)?;
+    if mode != InstallMode::Unlock
+        && pinned
+            .as_ref()
+            .is_some_and(|plan| plan.installed_release != installed_release)
+    {
+        return Err(InstallerError::new(
+            "Installed software changed",
+            "Detect and check this modem again.",
+            "The installed release changed after the preview.",
+        ));
+    }
+    let operation = if up_to_date {
+        crate::model::Operation::Repair
+    } else {
+        operation
+    };
     let saved_script = if request.password_action == crate::model::PasswordAction::Keep
         || request.pin_action == crate::model::PinAction::Keep
     {
@@ -1388,7 +1438,7 @@ pub fn perform_install(
         return Ok(InstallOutcome {
             verified_identity: Some(actual_identity.clone()),
         device_model: actual_identity.model.clone(), firmware: actual_identity.firmware.clone(), release: release.tag.clone(),
-            result: "dryRun".into(), title: "Deployment dry run completed".into(),
+            source, installed_release, up_to_date, payload, result: "dryRun".into(), title: "Deployment dry run completed".into(),
             message: format!("Verified {} ({}) and release {}. No installation files or startup settings were changed.", actual_identity.model, actual_identity.firmware, release.tag),
             operation, dashboard_url: None, api_url: None, ssh_address: None, diagnostic_path: None,
         });
@@ -1482,6 +1532,10 @@ pub fn perform_install(
     reporter.log("[+] Installation completed successfully");
     Ok(InstallOutcome {
         result: "success".into(),
+        source,
+        installed_release,
+        up_to_date,
+        payload,
         verified_identity: Some(actual_identity.clone()),
         device_model: actual_identity.model.clone(),
         firmware: actual_identity.firmware.clone(),
@@ -1507,6 +1561,22 @@ pub fn perform_install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_version_comes_only_from_a_numeric_release() {
+        assert_eq!(
+            installed_tag(r#"{"release":"v2.5"}"#).as_deref(),
+            Some("v2.5")
+        );
+        for invalid in [
+            "",
+            "{}",
+            r#"{"installer_version":"2.5.1"}"#,
+            r#"{"release":"local working tree"}"#,
+        ] {
+            assert!(installed_tag(invalid).is_none());
+        }
+    }
 
     #[test]
     fn ssh_known_hosts_supports_windows_paths_with_spaces() {

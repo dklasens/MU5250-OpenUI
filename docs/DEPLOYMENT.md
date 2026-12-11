@@ -12,11 +12,15 @@ installer downloads prebuilt assets and end users need neither Rust nor Node.js.
 ## Native Windows/macOS installer
 
 For a terminal-free installation, download **Open U60 Pro Installer** from the
-project's GitHub Releases. The Windows `.msi`/setup `.exe` and macOS `.dmg`
+project's GitHub Releases. Choose the Windows x64 setup EXE or the DMG for your Mac processor. These
 builds bundle ADB and guide the user through detection, unlock, installation,
 repair, or update. The app filters unrelated ADB devices, prompts when multiple
 MU5250 modems are present, and invalidates its plan when the modem address
-changes. See [`../installer/README.md`](../installer/README.md) for the complete
+changes. Select **Check device** and review the current and target releases.
+Known downgrades are blocked. If an older terminal installation has no version
+label, the installer requests acknowledgement before proceeding. Review the
+service restart, SSH configuration, firmware update policy and reboot details.
+See [`../installer/README.md`](../installer/README.md) for the complete
 behavior, source-build instructions, diagnostics, and signing notes.
 
 ## The whole flow at a glance
@@ -45,9 +49,7 @@ End state (persists across reboots):
 
 Newer MU5250 firmware removed the web-accessible USB-debug toggle
 (`zwrt_bsp.usb.set`) — on B04 the method is deleted from the daemon itself,
-so no web trick can re-enable ADB. (CN B27 and earlier still have it — if
-your device is that old, `setup.sh` can enable ADB directly and you can skip
-this section.)
+so setup requires the backup-key suffix when neither SSH nor ADB is available.
 
 What still works is the **config backup/restore path**: the backup is an
 openssl-encrypted tar of the system config, and the restore process runs as
@@ -127,11 +129,14 @@ taken seconds earlier.
 bash setup.sh
 ```
 
-- Prompts for the router admin password and the agent API password.
+- Choose a software source, then use the hidden dashboard password and PIN
+  prompts. A blank PIN disables it. Setup asks for the router admin password
+  and suffix only when unlock is required. Password arguments are rejected.
+  Automation can provide `ZTE_AGENT_PASSWORD`, `ZTE_AGENT_PIN`, `ROUTER_PW`
+  and `ZTE_BACKUP_SUFFIX` through a private environment.
 - **Choose "build from source"** (the default, fully auditable). The
   pre-built download comes from this repo's GitHub releases and matches
-  the dashboard — use it when installing the Rust toolchain isn't
-  practical.
+  the dashboard version in this checkout. A version mismatch stops setup before modem access.
 - All packages and the built/downloaded agent are prepared before unlock. A
   downloaded agent must match its release checksum. If the device is locked,
   setup then runs the backup dry run and confirmed restore; otherwise it
@@ -247,8 +252,7 @@ Notes:
 ## Post-FOTA recovery playbook
 
 1. Verify the update landed and the device boots stock: ping, web UI up.
-2. Re-run the sequence: `zunlock.py` (if ADB is gone) → `setup.sh` →
-   `zharden.sh` → `deploy-dashboard.sh`.
+2. Use the desktop repair flow or run `bash setup.sh` followed by `bash deploy-dashboard.sh`.
 3. Confirm FOTA auto-update is off again:
    `ssh -p 2222 root@192.168.0.1 'uci get zwrt_zte_dm.dm_update.dm_update_mode'` → `0`.
 4. If the backup-key suffix ever stops working (ZTE rotated it): extract the

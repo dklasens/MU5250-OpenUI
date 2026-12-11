@@ -14,9 +14,9 @@ Download from [GitHub Releases](https://github.com/dklasens/MU5250-OpenUI/releas
 | macOS 15+ · Intel | `x64.dmg` | `x86_64.app.zip` |
 | Windows x64 | `x64-setup.exe` | MSI for managed installation; portable ZIP |
 
-**v2.5 signing:** Mac packages are ad-hoc signed and not Apple-notarized. Windows
-packages are unsigned. The operating system may show an unverified-publisher
-warning. Download only from the linked project release and verify its checksums.
+Check the release notes for package signing status. Without signing credentials,
+Mac builds are ad-hoc signed without notarization and Windows packages are
+unsigned. Download only from the project release and verify the checksums.
 
 Windows requires a compatible modem USB driver and OpenSSH Client (Windows
 Settings → Optional features). Setup installs WebView2 when required; this may
@@ -28,12 +28,18 @@ Both Mac architectures are built and tested on macOS 15 runners. Windows checks
 run on GitHub's Windows runner; they do not establish compatibility with every
 Windows client configuration or USB driver.
 
-## Connect → Check → Install → Open dashboard
+## Connect → Settings → Review → Finish
+
+For routine updates on the same computer, keep the current sign-in settings
+and select **Check device → Update → Open dashboard**. A matching release
+offers **Repair**. You can close the app if no changes are needed.
+
+### First installation
 
 1. Join the modem Wi-Fi or connect through USB tethering. For unlocking or ADB
    installation, also connect a USB data cable. Keep this computer connected to
    the modem network throughout installation.
-2. Detect the modem. If more than one compatible modem is attached, select it.
+2. Wait for automatic detection. After a connection change select **Detect**. If more than one compatible modem is attached, select it.
 3. For a locked device, enter the router admin password and backup-key suffix.
    The key is available in the
    [upstream issue #8 discussion](https://github.com/jesther-ai/open-u60-pro/issues/8).
@@ -44,11 +50,18 @@ Windows client configuration or USB driver.
    explicit choices.
 5. Select **Check device**. The installer checks host prerequisites, downloads
    or reuses verified files and verifies the device. Review the model, firmware
-   and software version. Editing settings requires another check.
-6. Select **Install**, **Repair** or **Update**. Locked devices receive a separate
+   and software version. The review shows the file source, sign-in choices and
+   reboots. **Edit settings** returns to configuration and requires a new check.
+   If the installed version is unknown, check the target yourself before choosing
+   to continue. A known newer installation blocks the downgrade.
+6. Select **Install**, **Repair** or **Update**. This deploys the agent, helper
+   and dashboard, sets up key-only SSH and disables automatic firmware updates.
+   Dashboard access may pause while the agent restarts. Locked devices receive a separate
    confirmation after the actual backup and downloads have been prepared and
    verified, immediately before upload/restore.
-7. Wait for verification, then select **Open dashboard**. Connection details can
+7. A locked modem restarts during restore. A final reboot normally restores USB
+   tethering. Keep the data cable connected and rejoin Wi-Fi if needed.
+   Wait for verification, then select **Open dashboard**. Connection details can
    also be copied. The dashboard password is separate from the stock router
    admin password.
 
@@ -56,6 +69,21 @@ A locked-device check uses the normal temporary configuration export and prepare
 an unlock backup locally; it does not upload or restore it. Storage and shell
 checks become available after unlocking. This limitation is not a guarantee of
 compatibility with every firmware. Read [SAFETY.md](../docs/SAFETY.md) first.
+
+## If you cannot continue
+
+| What you see | What to do |
+|---|---|
+| Check device unavailable | Read the issue on the settings panel. On Windows, add OpenSSH Client under Settings → Optional features if missing. Check the network and device address, then select **Detect again**. |
+| USB reconnection delayed | Stay on modem Wi-Fi, use a USB data cable and check the modem driver on Windows. Keep the app open while verification is running. |
+| Files unavailable or too old | Reconnect to the internet or select a trusted matching folder under **Offline bundle and diagnostics**. |
+| Existing version unknown | Earlier terminal installs may have no release label. Check your installation record. Close the app if the selected release could be older. |
+| Previous installation interrupted | Follow the recovery prompt before trying a new installation. |
+
+Detecting again or changing the address or modem clears credential fields and
+resets the offline selection. Entered credentials are masked again during checks
+and cleared after a deployment attempt. Select **Retry check** after fixing
+a check error. This only runs the check.
 
 ## Safe stopping and recovery
 
@@ -82,9 +110,16 @@ agent/dashboard installation, not a firmware-level restore.
 Verified bundles are cached automatically by content. Later checks reuse a
 matching valid bundle, including when online release selection is unavailable.
 Use **Offline bundle and diagnostics → Browse** to choose a separate bundle.
-Files are checked again before use. Installer and payload major/minor versions
-must match; an incompatible future release requires its corresponding installer.
-The checked release is pinned for the following installation.
+Files are checked again before use. The payload must match the installer major and minor
+versions and be at least as recent as its patch. The installer uses the newest
+compatible cached version when release lookup fails. The checked release and
+file hashes are pinned through installation. Use only trusted offline folders.
+
+For pre-release testing, run `bash scripts/build-offline-bundle.sh dist/test-bundle`
+from a clean checkout with the cross-compiler and Node installed. Choose the
+folder containing `bundle.json` in the app. Run
+`U60_TEST_BUNDLE="$PWD/dist/test-bundle" cargo test -p mu5250-installer --locked loads_builder_output_when_supplied`
+to verify the manifest and payload formats without a modem.
 
 The installer owns a dedicated SSH key in the operating system's local application
 data directory under `open-u60-pro/ssh/id_ed25519`. It does not replace the user's
@@ -114,8 +149,7 @@ retain sensitive modem configuration. Never publish these files or SSH keys.
 
 Package startup diagnostics launch the real WebView and execute `adb version`.
 They disable modem commands and do not perform physical deployment. UI tests and
-published wireframes use sample data. The physical v2.3 deployment evidence does
-not substitute for a v2.5 installer end-to-end hardware test. Dashboard/API traffic remains
+published wireframes use sample data. The v2.5.1 terminal deployment and desktop startup checks cover different parts of the process. A full desktop installation still needs hardware verification. Dashboard/API traffic remains
 HTTP on the LAN.
 
 ## Build and test
@@ -150,14 +184,13 @@ ID builds require complete notarization credentials and pass Gatekeeper checks.
 
 For certificate-based Windows signing, configure `WINDOWS_CERTIFICATE` (base64
 PFX) and `WINDOWS_CERTIFICATE_PASSWORD`. The workflow imports it temporarily,
-configures SHA-256 Authenticode signing with timestamping, verifies the setup
-signature and removes temporary credentials. Certificates requiring a remote
+configures SHA-256 Authenticode signing with timestamping, verifies the publisher for each package and installed executable and removes temporary credentials. Certificates requiring a remote
 signing service or hardware token need that provider's integration separately.
 Do not put certificates or passwords in source or issue comments.
 
 ## Wireframes
 
-[View the v2.5 installer wireframes](../docs/INSTALLER-WIREFRAMES.md). They render
+[View the v2.5.1 installer screens](../docs/INSTALLER-WIREFRAMES.md). They render
 the actual React interface through a separate sample-only bridge, which is not
 included in the desktop bundle.
 

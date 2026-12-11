@@ -32,38 +32,80 @@ fn error(detail: impl ToString) -> InstallerError {
         detail.to_string(),
     )
 }
+pub fn version(tag: &str) -> Option<[u32; 3]> {
+    let mut parts = tag.strip_prefix('v').unwrap_or(tag).split('.');
+    let number = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    let value = [
+        number(parts.next()?)?,
+        number(parts.next()?)?,
+        number(parts.next().unwrap_or("0"))?,
+    ];
+    parts.next().is_none().then_some(value)
+}
+
 pub fn compatible_release(release: &str) -> Result<(), InstallerError> {
-    let version = release.strip_prefix('v').unwrap_or(release);
-    let parts: Vec<_> = version.split('.').collect();
-    let installer: Vec<_> = env!("CARGO_PKG_VERSION").split('.').collect();
-    if !(2..=3).contains(&parts.len())
-        || parts
-            .iter()
-            .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
-        || parts[..2] != installer[..2]
-    {
-        return Err(InstallerError::new("This software release needs a matching installer", "Download the installer published with the selected agent/dashboard release, then check again.", "Installer and payload major/minor versions must match; prerelease payloads are not accepted."));
+    let installer = version(env!("CARGO_PKG_VERSION")).expect("numeric installer version");
+    if !version(release).is_some_and(|v| v[..2] == installer[..2] && v >= installer) {
+        return Err(InstallerError::new("This bundle does not match the installer",
+            format!("Select v{} or a later patch in the same release series, or download the latest installer.", env!("CARGO_PKG_VERSION")),
+            "The software must match the installer major and minor versions and cannot predate its patch."));
     }
     Ok(())
 }
 
+pub fn compare_installed(installed: Option<&str>, release: &str) -> Result<bool, InstallerError> {
+    compatible_release(release)?;
+    let Some(current) = installed.and_then(version) else {
+        return Ok(false);
+    };
+    let target = version(release).expect("validated release");
+    if current > target {
+        return Err(InstallerError::new(
+            "The modem has newer software",
+            format!(
+                "This would downgrade v{}.{}.{} to {release}. Choose a newer bundle or installer.",
+                current[0], current[1], current[2]
+            ),
+            "Installation stopped before software activation.",
+        ));
+    }
+    Ok(current == target)
+}
+
+// Bind a successful check to the exact staged bytes, even for a mutable local directory.
+pub fn fingerprint(work: &Path) -> Result<[u8; 32], InstallerError> {
+    let mut digest = Sha256::new();
+    for name in NAMES {
+        digest.update(Sha256::digest(read_limited(&work.join(name))?));
+    }
+    Ok(digest.finalize().into())
+}
+
 pub fn find_cached(release: Option<&str>) -> Option<PathBuf> {
     let parent = dirs::cache_dir()?.join("open-u60-pro/bundles");
-    let mut entries: Vec<_> = fs::read_dir(parent)
+    fs::read_dir(parent)
         .ok()?
         .filter_map(Result::ok)
         .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
-        .collect();
-    entries.sort_by_key(|entry| {
-        std::cmp::Reverse(entry.metadata().ok().and_then(|m| m.modified().ok()))
-    });
-    entries.into_iter().find_map(|entry| {
-        let path = entry.path();
-        let tag = load(&path).ok()?;
-        release
-            .is_none_or(|expected| expected == tag)
-            .then_some(path)
-    })
+        .filter_map(|entry| {
+            let path = entry.path();
+            let tag = load(&path).ok()?;
+            if release.is_some_and(|expected| expected != tag) {
+                return None;
+            }
+            Some((
+                version(&tag)?,
+                entry.metadata().ok()?.modified().ok()?,
+                path,
+            ))
+        })
+        .max()
+        .map(|(_, _, path)| path)
 }
 
 pub fn read_limited(path: &Path) -> Result<Vec<u8>, InstallerError> {
@@ -237,6 +279,37 @@ mod tests {
         builder.into_inner().unwrap().finish().unwrap()
     }
     #[test]
+    fn compares_patch_versions_and_blocks_downgrades() {
+        let tag = env!("CARGO_PKG_VERSION");
+        assert_eq!(version("v2.5"), version("2.5.0"));
+        assert!(version("v2.5.12") > version("v2.5.2"));
+        assert!(version("v2.5.1.0").is_none());
+        assert!(compare_installed(Some("v999.0"), tag).is_err());
+        assert!(compare_installed(Some(tag), tag).unwrap());
+        assert!(!compare_installed(None, tag).unwrap());
+        let [major, minor, patch] = version(tag).unwrap();
+        if patch > 0 {
+            assert!(compatible_release(&format!("v{major}.{minor}")).is_err());
+        }
+    }
+
+    #[test]
+    fn loads_builder_output_when_supplied() {
+        if let Some(path) = std::env::var_os("U60_TEST_BUNDLE") {
+            let path = Path::new(&path);
+            assert_eq!(
+                load(path).unwrap(),
+                format!("v{}", env!("CARGO_PKG_VERSION"))
+            );
+            assert!(fingerprint(path).is_ok());
+            validate_agent(&read_limited(&path.join("zte-agent")).unwrap()).unwrap();
+            validate_agent(&read_limited(&path.join("zte-esim")).unwrap()).unwrap();
+            validate_dashboard(&read_limited(&path.join("dashboard-dist.tar.gz")).unwrap())
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn rejects_unreviewed_payload_protocol_versions() {
         assert!(compatible_release(&format!("v{}", env!("CARGO_PKG_VERSION"))).is_ok());
         for tag in ["v999.0", "v1.0", "v2.4-beta", "../../payload", "v2", ""] {
@@ -276,7 +349,9 @@ mod tests {
             load(temp.path()).unwrap(),
             format!("v{}", env!("CARGO_PKG_VERSION"))
         );
+        let checked = fingerprint(temp.path()).unwrap();
         fs::write(temp.path().join("zte-agent"), "corruption").unwrap();
+        assert_ne!(checked, fingerprint(temp.path()).unwrap());
         assert!(load(temp.path()).is_err());
     }
 }

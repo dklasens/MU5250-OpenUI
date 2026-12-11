@@ -13,43 +13,36 @@ ok()    { echo -e "${GREEN}[+]${NC} $1"; }
 warn()  { echo -e "${YELLOW}[!]${NC} $1"; }
 fail()  { echo -e "${RED}[-]${NC} $1" >&2; exit 1; }
 
-# ── Password input ──────────────────────────────────────────────────
-if [ $# -ge 2 ]; then
-    ROUTER_PASSWORD="$1"
-    AGENT_PASSWORD="$2"
-elif [ $# -eq 0 ]; then
-    echo -e "${CYAN}Router admin password:${NC} "
-    read -rs ROUTER_PASSWORD; echo
-    echo -e "${CYAN}Agent API password:${NC} "
-    read -rs AGENT_PASSWORD; echo
-    [ -z "$ROUTER_PASSWORD" ] && fail "Router password cannot be empty."
-    [ -z "$AGENT_PASSWORD" ] && fail "Agent password cannot be empty."
-else
-    echo "Usage: ./setup.sh [router-password agent-password]"
-    echo "       ./setup.sh    (interactive — prompts for passwords)"
+# Keep credentials out of command history and the process list.
+if [ "$#" -gt 0 ]; then
+    echo 'Usage: bash setup.sh  (use hidden prompts, never password arguments)'
+    if [ "$1" = "--help" ]; then exit 0; fi
     exit 1
+fi
+if [ "${ZTE_DRY_RUN:-0}" = 1 ]; then
+    info "Check only. No modem changes will be made."
+else
+    info "Setup installs the agent and helper, configures key-only SSH and disables automatic firmware updates."
+    info "For a locked modem, join its Wi-Fi and connect a USB data cable. Expect a reboot."
 fi
 
 GATEWAY="${ZTE_GATEWAY:-192.168.0.1}"
-AGENT_PORT=9090
 SSH_PORT=2222
 TARGET=aarch64-unknown-linux-musl
 BINARY=target/$TARGET/release/zte-agent
 ESIM_HELPER=target/$TARGET/release/zte-esim
-REMOTE_BIN=/data/zte-agent
-STARTUP_SCRIPT=/data/local/tmp/start_zte_agent.sh
-BINARY_CHANGED=false
-DOWNLOAD_URL="https://github.com/dklasens/MU5250-OpenUI/releases/latest/download/zte-agent"
-
 # ── Binary source menu ──────────────────────────────────────────────
 # Both options install this repo's agent. Option 1 downloads the pre-built
 # binary from this repo's GitHub releases (no dev tools needed); option 2
 # builds from source and stays the default so the binary is always auditable
 # and installable even when the release download is unreachable.
 echo ""
-echo -e "${CYAN}How would you like to get the zte-agent binary?${NC}"
-echo "  1) Download pre-built from this repo's GitHub releases (no dev tools"
-echo "     needed)"
+echo -e "${CYAN}How would you like to get the agent and helper?${NC}"
+if [ -n "${ZTE_BUNDLE_PATH:-}" ]; then
+    echo "  1) Use the selected offline bundle"
+else
+    echo "  1) Download the matching release from GitHub (no Rust needed)"
+fi
 echo "  2) Build from source (recommended — auditable; requires Rust toolchain)"
 echo ""
 echo -n "Choice [2]: "
@@ -96,6 +89,7 @@ else
     )
 fi
 
+DEPS+=("ssh||openssh-client|")
 MISSING_CMDS=()
 MISSING_INSTALLS=()
 ALL_OK=true
@@ -130,8 +124,6 @@ for entry in "${DEPS[@]}"; do
     fi
 done
 
-# For download path, ADB is only needed if SSH isn't set up — defer check
-# (we'll check SSH reachability later and skip ADB requirement if SSH works)
 
 if [ "$ALL_OK" = false ]; then
     # On macOS without brew, offer to install it first
@@ -216,11 +208,29 @@ if [ "$BUILD_CHOICE" = "2" ]; then
 fi
 ok "All prerequisites found."
 
+AGENT_PASSWORD="${ZTE_AGENT_PASSWORD:-}"
+if [ -z "$AGENT_PASSWORD" ]; then
+    IFS= read -rsp 'Dashboard password (also used for API access): ' AGENT_PASSWORD; echo
+    IFS= read -rsp 'Confirm dashboard password: ' CONFIRM_PASSWORD; echo
+    [ "$AGENT_PASSWORD" = "$CONFIRM_PASSWORD" ] || fail 'Passwords do not match.'
+    unset CONFIRM_PASSWORD
+fi
+[ -n "$AGENT_PASSWORD" ] || fail 'Dashboard password cannot be empty.'
+if [ -z "${ZTE_AGENT_PIN+x}" ]; then
+    IFS= read -rsp 'Dashboard PIN (six digits, blank disables PIN): ' ZTE_AGENT_PIN; echo
+fi
+if [ -n "$ZTE_AGENT_PIN" ] && ! [[ "$ZTE_AGENT_PIN" =~ ^[0-9]{6}$ ]]; then
+    fail "Use exactly six digits for the dashboard PIN or leave it blank."
+fi
+
 # Validate credentials before any unlock or deployment write.
-ZTE_AGENT_PASSWORD="$AGENT_PASSWORD" python3 -c 'import importlib.util,os; s=importlib.util.spec_from_file_location("startup", "scripts/render-agent-startup.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); m.render(os.environ["ZTE_AGENT_PASSWORD"],os.environ.get("ZTE_AGENT_PIN", ""))'
+ZTE_AGENT_PIN="$ZTE_AGENT_PIN" ZTE_AGENT_PASSWORD="$AGENT_PASSWORD" python3 -c 'import importlib.util,os; s=importlib.util.spec_from_file_location("startup", "scripts/render-agent-startup.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); m.render(os.environ["ZTE_AGENT_PASSWORD"],os.environ.get("ZTE_AGENT_PIN", ""))'
 PREPARE=(python3 scripts/deploy-components.py --prepare-only --bundle-output "$WORK/packages")
 if [ -n "${ZTE_BUNDLE_PATH:-}" ]; then PREPARE+=(--bundle "$ZTE_BUNDLE_PATH"); fi
 if [ "$BUILD_CHOICE" = 1 ]; then
+    # Do not overwrite Cargo's release outputs, even for a dry run.
+    BINARY="$WORK/zte-agent"
+    ESIM_HELPER="$WORK/zte-esim"
     PREPARE+=(--release-agent "$BINARY" --release-esim-helper "$ESIM_HELPER")
 else
     cargo build --locked --release --target "$TARGET" -p zte-agent -p zte-esim
@@ -238,8 +248,16 @@ if "${SSH[@]}" true >/dev/null 2>&1; then
 elif adb devices 2>/dev/null | grep -q 'device$'; then
     EXTRA+=(--auto-adb)
 else
+    ROUTER_PASSWORD="${ROUTER_PW:-}"
+    if [ -z "$ROUTER_PASSWORD" ]; then
+        IFS= read -rsp 'Router admin password for the stock modem page: ' ROUTER_PASSWORD; echo
+    fi
+    [ -n "$ROUTER_PASSWORD" ] || fail 'Router password cannot be empty.'
     SUFFIX="${ZTE_BACKUP_SUFFIX:-}"
-    if [ -z "$SUFFIX" ]; then read -rsp 'Backup-key suffix: ' SUFFIX; echo; fi
+    if [ -z "$SUFFIX" ]; then
+        info 'Find the suffix for your firmware in the discussion linked from installer/README.md.'
+        IFS= read -rsp 'Backup-key suffix: ' SUFFIX; echo
+    fi
     [ -n "$SUFFIX" ] || fail 'Backup-key suffix cannot be empty.'
     ROUTER_PW="$ROUTER_PASSWORD" ZTE_BACKUP_SUFFIX="$SUFFIX" \
         python3 scripts/zunlock.py --gw "$GATEWAY" --dry-run --keep-work "$WORK/unlock"
@@ -254,6 +272,10 @@ else
     EXTRA+=(--auto-adb --identity-file "$WORK/unlock/identity.json")
 fi
 if [ "${ZTE_DRY_RUN:-0}" = 1 ]; then EXTRA+=(--dry-run); fi
-ZTE_AGENT_PASSWORD="$AGENT_PASSWORD" python3 scripts/deploy-components.py \
+ZTE_AGENT_PIN="$ZTE_AGENT_PIN" ZTE_AGENT_PASSWORD="$AGENT_PASSWORD" python3 scripts/deploy-components.py \
     --agent "$BINARY" --esim-helper "$ESIM_HELPER" --harden --bundle "$WORK/packages" --gateway "$GATEWAY" "${EXTRA[@]}"
-ok 'Agent and key-only SSH verified. Run bash deploy-dashboard.sh to install the dashboard.'
+if [ "${ZTE_DRY_RUN:-0}" = 1 ]; then
+    ok 'Checks passed. No installation was performed.'
+else
+    ok 'Agent and key-only SSH verified. Run bash deploy-dashboard.sh to install the dashboard.'
+fi

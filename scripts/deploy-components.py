@@ -279,6 +279,17 @@ def harden(transport, programs, identity):
     print('Key-only SSH verified; firmware auto-update is off.')
 
 
+def require_matching_release(tag):
+    # setup.sh builds the dashboard from this checkout. Keep downloaded binaries in sync.
+    version = json.loads((ROOT / 'web-app' / 'package.json').read_text())['version']
+    raw = str(tag).removeprefix('v')
+    if re.fullmatch(r'[0-9]+[.][0-9]+', raw):
+        raw += '.0'
+    if raw != version:
+        raise ValueError(f'This checkout needs v{version}. Choose a matching offline bundle or build from source.')
+    print(f'Using software v{version} for this checkout.')
+
+
 def prepare_only(args):
     if not args.bundle_output: raise ValueError('--bundle-output is required for preparation')
     prepare_hardening(args.bundle, args.bundle_output)
@@ -288,10 +299,12 @@ def prepare_only(args):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             if args.bundle:
+                require_matching_release(json.loads((Path(args.bundle) / 'bundle.json').read_text())['release'])
                 sums = (Path(args.bundle) / 'sha256sums.txt').read_text()
                 binaries = {name: read_limited(Path(args.bundle) / name) for name in wanted}
             else:
                 release = json.loads(fetch('https://api.github.com/repos/dklasens/MU5250-OpenUI/releases/latest', root / 'release.json'))
+                require_matching_release(release['tag_name'])
                 urls = {item['name']: item['browser_download_url'] for item in release['assets']}
                 sums = fetch(urls['sha256sums.txt'], root / 'sha256sums.txt').decode()
                 binaries = {name: fetch(urls[name], root / name) for name in wanted}

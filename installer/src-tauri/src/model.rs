@@ -7,7 +7,7 @@ pub struct DetectionRequest {
     pub adb_serial: Option<String>,
 }
 
-#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallRequest {
     pub detection_id: String,
@@ -27,14 +27,14 @@ pub struct InstallRequest {
     pub bundle_path: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum PasswordAction {
     Keep,
     Replace,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum PinAction {
     Keep,
@@ -138,6 +138,11 @@ pub struct InstallOutcome {
     pub device_model: String,
     pub firmware: String,
     pub release: String,
+    pub source: &'static str,
+    pub installed_release: Option<String>,
+    pub up_to_date: bool,
+    #[serde(skip)]
+    pub payload: [u8; 32],
     pub title: String,
     pub message: String,
     pub operation: Operation,

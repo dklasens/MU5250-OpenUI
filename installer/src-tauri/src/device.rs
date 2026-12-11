@@ -287,7 +287,7 @@ pub fn detect(
     }
     if mode.is_some() && find_on_path("ssh").is_none() {
         problems.push(
-            "The system SSH client is missing. Enable OpenSSH Client and detect again.".into(),
+            "OpenSSH Client is missing. On Windows, add it under Settings → Optional features. On Mac, check that /usr/bin/ssh is available. Then select Detect again.".into(),
         );
     }
 
@@ -304,7 +304,7 @@ pub fn detect(
             ) {
                 Ok(identity) => Some(identity),
                 Err(error) => {
-                    problems.push(error.summary + ": " + &error.details);
+                    problems.push(format!("{}. {}", error.summary, error.guidance));
                     None
                 }
             }
