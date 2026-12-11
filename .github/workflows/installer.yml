@@ -18,8 +18,51 @@ jobs:
     uses: ./.github/workflows/checks.yml
     with:
       source_ref: ${{ inputs.release_tag || github.ref }}
+  offline-dependencies:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+      - name: Fetch the pinned OpenWrt packages from a verified mirror
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
+        run: |
+          python3 - <<'PY'
+          import hashlib, runpy, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          packages = runpy.run_path('scripts/deploy-components.py')['PACKAGES']
+          dest = Path('offline-dependencies')
+          dest.mkdir()
+          for name, (url, expected) in packages.items():
+              for host in ('downloads.openwrt.org', 'archive.openwrt.org', 'mirror-03.infra.openwrt.org'):
+                  print(f'Checking {name} from {host}', flush=True)
+                  result = subprocess.run([
+                      'curl', '--proto', '=https', '--fail', '--silent', '--show-error', '--location',
+                      '--retry', '2', '--connect-timeout', '10', '--max-time', '45',
+                      '--max-filesize', '2097152', url.replace('downloads.openwrt.org', host)
+                  ], stdout=subprocess.PIPE)
+                  if result.returncode:
+                      continue
+                  if hashlib.sha256(result.stdout).hexdigest() != expected:
+                      raise SystemExit(f'{name} failed integrity verification on {host}')
+                  (dest / f'{name}.ipk').write_bytes(result.stdout)
+                  break
+              else:
+                  raise SystemExit(f'Could not download {name} from any mirror')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
+        with:
+          name: offline-dependencies
+          path: offline-dependencies/*.ipk
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
-    needs: checks
+    needs: [checks, offline-dependencies]
     strategy:
       fail-fast: false
       matrix:
@@ -137,6 +180,12 @@ jobs:
           echo "Release $RELEASE_TAG was not created in time" >&2
           exit 1
 
+      - uses: actions/download-artifact@v4
+        if: matrix.name == 'macos-arm64' && (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '')
+        with:
+          name: offline-dependencies
+          path: ${{ runner.temp }}/offline-dependencies
+
       - name: Validate offline manifest against the draft software
         if: matrix.name == 'macos-arm64' && (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '')
         shell: bash
@@ -145,7 +194,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           export U60_TEST_BUNDLE="$RUNNER_TEMP/offline-bundle"
-          python3 scripts/deploy-components.py --prepare-only --bundle-output "$U60_TEST_BUNDLE"
+          python3 scripts/deploy-components.py --prepare-only --bundle "$RUNNER_TEMP/offline-dependencies" --bundle-output "$U60_TEST_BUNDLE"
           gh release download "$RELEASE_TAG" --dir "$U60_TEST_BUNDLE" --pattern zte-agent --pattern zte-esim --pattern dashboard-dist.tar.gz --pattern sha256sums.txt
           (cd "$U60_TEST_BUNDLE" && grep -E '  (zte-agent|zte-esim|dashboard-dist[.]tar[.]gz)$' sha256sums.txt > software.sha256 && test "$(wc -l < software.sha256)" -eq 3 && shasum -a 256 -c software.sha256)
           python3 scripts/finish-offline-bundle.py "$U60_TEST_BUNDLE"
