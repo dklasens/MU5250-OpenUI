@@ -16,6 +16,10 @@ release dates or hardware compatibility promises.
 
 ## Before feature work
 
+**Completed in [v2.5.1](releases/v2.5.1.md).** The five fixes, matched
+deployment and initial hardware measurements are recorded in the release
+notes. Repeat the comparison below for each candidate.
+
 1. Reproduce and fix **R1–R5** from the [review](BASELINE-v2.5.md#what-to-fix-first)
    in small changes with permanent tests. Start with the aggregate dashboard
    deadline and reset-day confirmation. Then protect inventory, cache freshness
