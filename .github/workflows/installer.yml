@@ -198,6 +198,8 @@ jobs:
           gh release download "$RELEASE_TAG" --dir "$U60_TEST_BUNDLE" --pattern zte-agent --pattern zte-esim --pattern dashboard-dist.tar.gz --pattern sha256sums.txt
           (cd "$U60_TEST_BUNDLE" && grep -E '  (zte-agent|zte-esim|dashboard-dist[.]tar[.]gz)$' sha256sums.txt > software.sha256 && test "$(wc -l < software.sha256)" -eq 3 && shasum -a 256 -c software.sha256)
           python3 scripts/finish-offline-bundle.py "$U60_TEST_BUNDLE"
+          # The Tauri context embeds installer/dist when compiling the loader test.
+          npm run build --prefix installer
           cargo test -p mu5250-installer --locked loads_builder_output_when_supplied
           archive="$(python3 scripts/package-offline-release.py "$U60_TEST_BUNDLE" "$RELEASE_TAG")"
           gh release upload "$RELEASE_TAG" "$archive" --clobber
