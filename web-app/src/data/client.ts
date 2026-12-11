@@ -5,12 +5,17 @@ export const AUTH_EXPIRED_EVENT = 'zte-auth-expired'
 
 let _token: string | null = sessionStorage.getItem('zte_token')
 
+// A request belongs to one sign-in, including when a token is reused.
+let session = 0
+
 export function setToken(t: string) {
+  session++
   _token = t
   sessionStorage.setItem('zte_token', t)
 }
 
 export function clearToken() {
+  session++
   _token = null
   sessionStorage.removeItem('zte_token')
 }
@@ -29,7 +34,8 @@ export class ApiError extends Error {
   }
 }
 
-function emitAuthExpired() {
+function emitAuthExpired(owner: number) {
+  if (owner !== session || !_token) return
   clearToken()
   window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT))
 }
@@ -43,6 +49,7 @@ export async function req(
   base = API_BASE,
   sendToken = true,
 ): Promise<Record<string, unknown>> {
+  const owner = session
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
   const headers: Record<string, string> = { ...(extraHeaders ?? {}) }
@@ -72,7 +79,7 @@ export async function req(
     }
 
     if (res.status === 401 && sendToken && base === API_BASE && path !== '/api/auth/login') {
-      emitAuthExpired()
+      emitAuthExpired(owner)
     }
     if (!res.ok || !json.ok) {
       throw new ApiError(json.error ?? `request failed (${res.status})`, res.status)
@@ -110,13 +117,14 @@ export async function confirmLan(ip: string, confirmationToken: string) {
 }
 
 export async function readCsv(path: string): Promise<{ csv: string }> {
+  const owner = session
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 30_000)
   try {
     const response = await fetch(`${API_BASE}${path}`, {
       headers: _token ? { Authorization: `Bearer ${_token}` } : {}, signal: controller.signal,
     })
-    if (response.status === 401) emitAuthExpired()
+    if (response.status === 401) emitAuthExpired(owner)
     if (!response.ok) throw new ApiError(`CSV download failed (${response.status})`, response.status)
     // Older agents and the emulator return a JSON envelope.
     if (response.headers.get('content-type')?.includes('application/json')) {

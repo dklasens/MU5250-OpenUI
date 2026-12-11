@@ -91,6 +91,29 @@ test.describe('billing cycle', () => {
     expect(agent.mutations()).toEqual([])
   })
 
+  for (const [name, reply] of [
+    ['unchanged', { reset_day: 16, reset_enabled: 0 }],
+    ['disabled', { reset_day: 20, reset_enabled: 0 }],
+    ['missing', {}],
+  ] as const) {
+    test(`an ${name} readback keeps the draft and offers a read-only refresh`, async ({ page, agent }) => {
+      useUsage(agent, { reset_enabled: 0, reset_day: 16 })
+      agent.on('PUT', '/api/data-usage/reset-day', { data: reply })
+      await openApp(page, { group: 'modem', tab: 'Data' })
+      await page.getByRole('button', { name: 'Set reset day' }).click()
+      await page.getByLabel('Reset day').fill('20')
+      await page.getByRole('button', { name: 'Save and turn on automatic reset' }).click()
+      await expect(page.getByText(/Save unconfirmed/)).toBeVisible()
+      await expect(page.getByText(/Reset day saved/)).toHaveCount(0)
+      const count = () => agent.requests({ method: 'GET', path: '/api/dashboard' }).length
+      const before = count()
+      await page.getByRole('button', { name: 'Refresh usage' }).click()
+      await expect.poll(count).toBeGreaterThan(before)
+      await expect(page.getByLabel('Reset day')).toHaveValue('20')
+      expect(agent.mutations()).toHaveLength(1)
+    })
+  }
+
   test('a failed save keeps the editor and the draft, and sends exactly one request', async ({ page, agent }) => {
     useUsage(agent, {})
     agent.on('PUT', '/api/data-usage/reset-day', { error: 'synthetic failure', status: 503 })
@@ -98,7 +121,7 @@ test.describe('billing cycle', () => {
     await page.getByRole('button', { name: 'Set reset day' }).click()
     await page.getByLabel('Reset day').fill('9')
     await page.getByRole('button', { name: 'Save', exact: true }).click()
-    await expect(page.getByText('synthetic failure')).toBeVisible()
+    await expect(page.getByText(/Save unconfirmed.*synthetic failure/)).toBeVisible()
     await expect(page.getByLabel('Reset day')).toHaveValue('9')
     expect(agent.requests({ method: 'PUT', path: '/api/data-usage/reset-day' })).toHaveLength(1)
   })

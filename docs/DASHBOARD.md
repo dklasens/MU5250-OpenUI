@@ -77,6 +77,8 @@ Both return `{ data, error, status, refreshing, refresh, mutate }`.
   cannot overwrite a mutation's reply.
 - The last-good cache is module-level so group switches render instantly. It is
   cleared (`clearPollCache`) on logout and when the session expires.
+- JSON and CSV requests remember the session that sent them. A delayed
+  401 can only expire that session.
 
 ## Displayed values
 
@@ -102,7 +104,12 @@ Both return `{ data, error, status, refreshing, refresh, mutate }`.
   without a timezone conversion. `reset_enabled: null` reads "unknown", not
   "disabled". `since_power_on` is shown as "Connection counters", because its
   `real_*` values reset with the data connection. Saving a reset day also
-  enables automatic reset, and the button says so.
+  enables automatic reset, and the button says so. If the modem does not
+  confirm both settings the form keeps the draft. **Refresh usage** reads
+  the heartbeat without submitting another change.
+- **Clients.** Partial lists identify unreadable sources. A failed refresh
+  preserves the last successful list with a stale warning. Only a confirmed
+  empty list displays “No clients connected”.
 - **Band locks.** Each lock is `unknown` (not reported), `automatic` (`0` or
   empty) or `locked`. LTE is a bitmask; NR SA and NSA are separate lists and
   are read separately. A lock that covers every supported band shows

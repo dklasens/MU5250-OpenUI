@@ -141,6 +141,14 @@ impl<T> Core<T> {
             slot = self.slot.safe_lock();
             flight.armed = false;
             let now = Instant::now();
+            // An observation collected across a mutation must never replace the
+            // last good sample. Cached (unannotated) reads keep their existing
+            // contract of returning the racing value only to its own caller.
+            if wait.is_some() && slot.generation != generation {
+                slot.refreshing = false;
+                self.done.notify_all();
+                return slot;
+            }
             match result {
                 Ok(value) => {
                     slot.value = Some(value);
@@ -174,6 +182,10 @@ impl<T> Core<T> {
         let mut slot = self.slot.safe_lock();
         slot.attempted = None;
         slot.generation = slot.generation.wrapping_add(1);
+        slot.failures = 0;
+        if !clear {
+            slot.error = Some("reading invalidated by a change".into());
+        }
         if clear {
             slot.value = None;
             slot.sampled = None;
@@ -265,6 +277,27 @@ impl<T: Clone> Observed<T> {
         self.read_within(ttl, FIRST_SAMPLE_WAIT, refresh)
     }
 
+    /// Share one absolute request deadline across independent sources. A skipped
+    /// read must not count as an attempt or trigger failure backoff.
+    pub fn read_until(
+        &self,
+        ttl: Duration,
+        deadline: Instant,
+        refresh: impl FnOnce() -> Result<T, String>,
+    ) -> Sample<T> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let slot = self.core.slot.safe_lock();
+            let mut sample = Self::snapshot(&slot, ttl);
+            if slot.due(ttl) {
+                sample.freshness.error = Some("dashboard read deadline reached".into());
+                sample.freshness.stale = true;
+            }
+            return sample;
+        }
+        self.read_within(ttl, remaining.min(FIRST_SAMPLE_WAIT), refresh)
+    }
+
     fn read_within(
         &self,
         ttl: Duration,
@@ -272,6 +305,10 @@ impl<T: Clone> Observed<T> {
         refresh: impl FnOnce() -> Result<T, String>,
     ) -> Sample<T> {
         let slot = self.core.read(ttl, Some(wait), refresh);
+        Self::snapshot(&slot, ttl)
+    }
+
+    fn snapshot(slot: &Slot<T>, ttl: Duration) -> Sample<T> {
         let age = slot.sampled.map(|at| at.elapsed());
         let error = match (&slot.error, &slot.value) {
             (Some(error), _) => Some(error.clone()),
@@ -385,6 +422,55 @@ mod observation_tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
+
+    #[test]
+    fn expired_batch_preserves_good_data_and_does_not_back_off_skipped_reads() {
+        let source = Observed::default();
+        let ttl = Duration::from_secs(60);
+        let cold = source.read_until(ttl, Instant::now(), || panic!("no budget"));
+        assert!(cold.freshness.stale && cold.value.is_none());
+        assert_eq!(source.read(ttl, || Ok(4)).value, Some(4));
+        let warm = source.read_until(ttl, Instant::now(), || panic!("cached"));
+        assert!(!warm.freshness.stale);
+        let expired = source.read_until(Duration::ZERO, Instant::now(), || panic!("no budget"));
+        assert!(expired.freshness.stale);
+        assert_eq!(expired.value, Some(4));
+        assert_eq!(source.read(Duration::ZERO, || Ok(5)).value, Some(5));
+    }
+
+    #[test]
+    fn invalidation_during_refresh_keeps_old_sample_stale_until_recovery() {
+        let source = Observed::default();
+        let ttl = Duration::from_secs(60);
+        let first = source.read(ttl, || Ok(1));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let source = &source;
+            let slow = scope.spawn(move || {
+                source.read(Duration::ZERO, || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(2)
+                })
+            });
+            entered_rx.recv().unwrap();
+            source.invalidate();
+            let concurrent = source.read(ttl, || panic!("single flight"));
+            release_tx.send(()).unwrap();
+            for sample in [concurrent, slow.join().unwrap()] {
+                assert_eq!(sample.value, Some(1));
+                assert!(sample.freshness.stale);
+                assert_eq!(
+                    sample.freshness.sampled_at_ms,
+                    first.freshness.sampled_at_ms
+                );
+            }
+        });
+        let fresh = source.read(ttl, || Ok(3));
+        assert_eq!(fresh.value, Some(3));
+        assert!(!fresh.freshness.stale);
+    }
 
     #[test]
     fn failed_refresh_retains_sample_and_throttles_retries() {

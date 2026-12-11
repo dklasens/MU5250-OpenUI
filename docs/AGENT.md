@@ -31,7 +31,7 @@ is a route below — `scripts/check-api-contract.py` enforces both directions
 | Auth | `POST /api/auth/login` — bearer token, sliding 1 h expiry |
 | Batch | `GET /api/dashboard` — device, battery, cpu, memory, speed, data usage, signal, wan, wan6, thermal in one request, plus `esim: {status, available}` (capability only; see eSIM). The app's heartbeat: Home, Signal and Modem/Data all read it instead of polling their own endpoints |
 | Status | `GET /api/device`, `/api/cpu`, `/api/memory`, `/api/system/top` |
-| Network | `GET /api/network/clients` |
+| Network | `GET /api/network/clients` returns `clients` and `missing_sources`. An incomplete read with no usable rows returns 503. |
 | Device | `GET /api/device/battery-info`, `/api/device/thermal/all`, `/api/device/battery/detail`, `/api/device/charger`; `POST /api/device/reboot`, `/api/device/shutdown` |
 | System | `POST /api/system/restart-agent`, `/api/system/kill-bloat` |
 | Wi-Fi | `GET /api/wifi/status`, `PUT /api/wifi/settings` |
@@ -213,10 +213,17 @@ confirmation endpoint accepts only the token scoped to that pending change;
 it does not require forwarding the general session token to the new address.
 
 Dashboard `sources` metadata reports the last successful sample time, age,
-refresh interval, staleness and collection error for signal, WAN, IPv6 WAN,
-thermal and data-usage sources. Failed refreshes retain the last successful
-reading and mark it stale. The UI shows source failures and charge-policy
-errors, and warns when its entire dashboard refresh fails.
+refresh interval, staleness and collection error for signal, speed, WAN,
+IPv6 WAN, thermal and data usage. A 10 s budget covers foreground firmware
+reads and cache waits. A skipped refresh stays eligible for the next poll.
+Failed or invalidated observations retain the previous good sample as stale.
+The UI shows source failures and charge-policy errors, and warns when its
+entire dashboard refresh fails.
+
+Client discovery lists unavailable Wi-Fi bands, ARP and bridge sources in
+`missing_sources`. A successful empty inventory requires all four sources.
+Missing DHCP hostnames alone do not affect discovery. Wi-Fi status returns
+`null` for an unreadable band's count and for a total that depends on it.
 
 `data_usage` (in `/api/dashboard` and the `PUT /api/data-usage/reset-day`
 reply) reports counters as numbers, or `null` when the firmware omits or
@@ -227,7 +234,10 @@ supplies a valid value. `clear_date_record` (`YYYY/MM/DD`) and
 `next_clear_date` (`YYYYMMDD`) are passed through as the firmware stores them.
 `since_power_on` holds the firmware's `real_*` counters; on HK B04 these reset
 with the data connection, not only at power-on, so the dashboard labels them
-connection counters. Saving a reset day also enables the automatic reset.
+connection counters. Saving a reset day also enables automatic reset. The
+setter returns 200 only when the readback confirms both fields. A 503 means
+the change is unconfirmed and may already have taken effect. Read the
+dashboard again before deciding whether to retry.
 
 Signal and connection loggers share the dashboard's radio source (one-second
 minimum refresh interval). CSV files have an 8 MiB cap per logger, buffered

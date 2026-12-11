@@ -4,13 +4,15 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 const ts = require('typescript')
-function fixture() {
+function fixture(reply) {
+  const events = []
   const requests = []
-  const context = { exports: {}, AbortController, setTimeout, clearTimeout,
-    window: { location: { hostname: '192.168.0.1' }, dispatchEvent: () => {} },
+  const context = { exports: {}, Event, AbortController, setTimeout, clearTimeout,
+    window: { location: { hostname: '192.168.0.1' }, dispatchEvent: (event) => events.push(event.type) },
     sessionStorage: { getItem: () => 'general-session-secret', setItem: () => {}, removeItem: () => {} },
     fetch: async (url, options) => {
       requests.push({ url, options })
+      if (reply) return reply
       return { ok: true, status: 200, json: async () => ({ ok: true, data: {} }) }
     },
   }
@@ -18,7 +20,7 @@ function fixture() {
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
   } }).outputText, context)
-  return { client: context.exports, requests }
+  return { client: context.exports, requests, events }
 }
 test('LAN confirmation carries only the scoped nonce to the new address', async () => {
   const { client, requests } = fixture()
@@ -36,3 +38,27 @@ test('LAN confirmation rejects URLs and addresses outside private IPv4 space', a
   }
   assert.equal(requests.length, 0)
 })
+
+const unauthorized = { ok: false, status: 401, json: async () => ({ ok: false, error: 'expired' }) }
+for (const [kind, read] of [
+  ['JSON', (client) => client.get('/api/dashboard')],
+  ['CSV', (client) => client.readCsv('/api/logger/signal/export')],
+]) {
+  test(`${kind} late 401 leaves a replacement session alone`, async () => {
+    let respond
+    const { client, events } = fixture(new Promise((resolve) => { respond = resolve }))
+    const pending = read(client)
+    client.clearToken()
+    client.setToken('replacement')
+    respond(unauthorized)
+    await assert.rejects(pending, { status: 401 })
+    assert.equal(client.hasToken(), true)
+    assert.deepEqual(events, [])
+  })
+  test(`${kind} current 401 expires the session once`, async () => {
+    const { client, events } = fixture(unauthorized)
+    await Promise.all([assert.rejects(read(client)), assert.rejects(read(client))])
+    assert.equal(client.hasToken(), false)
+    assert.deepEqual(events, [client.AUTH_EXPIRED_EVENT])
+  })
+}

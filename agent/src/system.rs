@@ -320,9 +320,9 @@ impl SpeedTracker {
         }
     }
 
-    pub fn sample(&self) -> Sample<SpeedSnapshot> {
-        self.source.read(SPEED_TTL, || {
-            let stats = read_wwandst()?;
+    pub fn sample(&self, budget: crate::ubus::PollBudget) -> Sample<SpeedSnapshot> {
+        self.source.read_until(SPEED_TTL, budget.0, || {
+            let stats = read_wwandst(budget)?;
             *self.last_reply.safe_lock() = Some((Instant::now(), stats.clone()));
             let current = wan_counters(&stats)?;
             let now = Instant::now();
@@ -346,8 +346,8 @@ impl SpeedTracker {
 
 /// `zwrt_data get_wwandst` for the web module's cid 1: the WAN counters behind
 /// both the throughput and the data-usage readings.
-pub fn read_wwandst() -> Result<Value, String> {
-    crate::ubus::call_poll(
+pub fn read_wwandst(budget: crate::ubus::PollBudget) -> Result<Value, String> {
+    budget.call(
         "zwrt_data",
         "get_wwandst",
         Some(r#"{"source_module":"web","cid":1,"type":4}"#),
@@ -437,7 +437,7 @@ impl FirmwareInfo {
         }
     }
 
-    pub fn get(&self) -> Option<FirmwareIdentity> {
+    pub fn get(&self, budget: crate::ubus::PollBudget) -> Option<FirmwareIdentity> {
         let mut state = self.state.safe_lock();
         if state.0.is_some() {
             return state.0.clone();
@@ -451,8 +451,9 @@ impl FirmwareInfo {
         // and return None, as they would after a failed read.
         state.1 = Some(Instant::now());
         drop(state);
-        let info =
-            crate::ubus::call_poll("zwrt_zte_mdm.api", "get_zwrt_common_info", Some("{}")).ok()?;
+        let info = budget
+            .call("zwrt_zte_mdm.api", "get_zwrt_common_info", Some("{}"))
+            .ok()?;
         let text = |key: &str| {
             info.get(key)
                 .and_then(|v| v.as_str())

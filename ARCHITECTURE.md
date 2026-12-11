@@ -125,9 +125,12 @@ not every worker. Only a source with no value and no failure yet makes callers
 wait for the refresh, for at most 3 s (`Cached` waits for the refresh to
 finish). After consecutive failures the retry interval doubles from the TTL up
 to 30 s (never below the TTL), and resets on success. An `invalidate()` during
-a refresh forces another read. Heartbeat ubus reads use `ubus::call_poll`
-(3 s deadline instead of the default 10 s); mutations and on-demand calls keep
-10 s.
+a refresh forces another read. `Observed` discards an in-flight response
+superseded by an invalidation and marks the prior sample stale. The dashboard
+shares one 10 s monotonic deadline across firmware reads, usage fallbacks
+and cache waits. Each command gets at most 3 s or the remaining budget,
+whichever is shorter. Skipped refreshes stay due. Mutations retain the
+default 10 s command limit.
 
 `GET /api/dashboard` is the heartbeat batch:
 

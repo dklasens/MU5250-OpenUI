@@ -87,7 +87,7 @@ export default function ClientsTab() {
     )
   }
 
-  const clients = clientsPoll.data
+  const { clients, missing } = clientsPoll.data
   const grouped = groupClients(clients)
   const usbLink = usbPoll.data?.link
   const usbNegotiatedRate = formatBitrate(usbLink?.negotiated_mbps)
@@ -112,6 +112,11 @@ export default function ClientsTab() {
             action={{ label: 'Retry', onClick: clientsPoll.refresh, loading: clientsPoll.refreshing }}
           >
             Showing the last client list that loaded. The latest refresh failed: {clientsPoll.error}
+          </InlineStatus>
+        )}
+        {missing.length > 0 && (
+          <InlineStatus kind="warn" className="mb-3">
+            The client list may be incomplete. Could not read {missing.join(', ')}.
           </InlineStatus>
         )}
         {clients.length === 0 ? (

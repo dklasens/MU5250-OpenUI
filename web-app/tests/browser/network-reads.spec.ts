@@ -64,6 +64,29 @@ test.describe('Clients (R07)', () => {
     await expect(page.getByText('No clients connected', { exact: true })).toBeVisible()
   })
 
+  test('a partial inventory warns and recovers on refresh', async ({ page, agent }) => {
+    agent.once('GET', CLIENTS, { data: { ...fx.clients(), missing_sources: ['5 GHz Wi-Fi'] } })
+    await openClients(page, agent)
+    await expect(page.getByText(/may be incomplete.*5 GHz Wi-Fi/)).toBeVisible()
+    await expect(shown(page.getByText('synthetic-laptop'))).toBeVisible()
+    await page.getByRole('button', { name: 'Refresh' }).click()
+    await expect(page.getByText(/may be incomplete/)).toHaveCount(0)
+  })
+
+  test('missing or malformed inventory cannot replace a known list with zero', async ({page,agent}) => {
+    await openClients(page, agent)
+    await expect(page.getByText('Connected clients (3)')).toBeVisible()
+    for (const data of [{}, { clients: [null] }, { clients: [], missing_sources: ['bridge'] }]) {
+      agent.once('GET', CLIENTS, { data })
+      await page.getByRole('button', { name: 'Refresh' }).click()
+      await expect(page.getByText(/Showing the last client list/)).toBeVisible()
+      await expect(page.getByText('No clients connected')).toHaveCount(0)
+      await expect(shown(page.getByText('synthetic-laptop'))).toBeVisible()
+      await page.getByRole('button', { name: 'Retry' }).click()
+      await expect(page.getByText(/Showing the last client list/)).toHaveCount(0)
+    }
+  })
+
   test('a USB-status failure is reported on the USB card and does not hide the clients', async ({ page, agent }) => {
     agent.fail('GET', USB, { error: 'usb ubus busy' })
     await openClients(page, agent)

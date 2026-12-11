@@ -1,7 +1,7 @@
 use crate::process::{BoundedCommand, DEFAULT_DEADLINE};
 use std::collections::HashMap;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -9,6 +9,28 @@ use serde_json::Value;
 /// the dashboard heartbeat, where a hung firmware daemon should cost a few
 /// seconds and a stale reading, not the default 10 s per source.
 pub const POLL_DEADLINE: Duration = Duration::from_secs(3);
+
+/// A dashboard request shares one monotonic cutoff across every command.
+#[derive(Clone, Copy)]
+pub struct PollBudget(pub Instant);
+
+impl PollBudget {
+    fn timeout(self) -> Result<Duration, String> {
+        let left = self.0.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("dashboard read deadline reached".into());
+        }
+        Ok(left.min(POLL_DEADLINE))
+    }
+
+    pub fn call(self, object: &str, method: &str, params: Option<&str>) -> Result<Value, String> {
+        call_within(object, method, params, self.timeout()?)
+    }
+
+    pub fn uci_get(self, key: &str) -> Result<String, String> {
+        uci_get_within(key, self.timeout()?)
+    }
+}
 
 /// Call `ubus call <object> <method> [<params>]` and parse JSON output.
 pub fn call(object: &str, method: &str, params: Option<&str>) -> Result<Value, String> {
@@ -116,9 +138,13 @@ fn uci_unquote(raw: &str) -> String {
 
 /// Run `uci get <key>` and return the value.
 pub fn uci_get(key: &str) -> Result<String, String> {
+    uci_get_within(key, DEFAULT_DEADLINE)
+}
+
+fn uci_get_within(key: &str, timeout: Duration) -> Result<String, String> {
     let output = Command::new("uci")
         .args(["get", key])
-        .bounded_output()
+        .bounded_output_within(timeout)
         .map_err(|e| format!("uci exec: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -168,6 +194,21 @@ pub fn uci_commit(config: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{parse_uci_show, uci_unquote};
+
+    #[test]
+    fn command_timeouts_share_the_batch_cutoff() {
+        use super::{Duration, Instant, PollBudget, POLL_DEADLINE};
+        let long = PollBudget(Instant::now() + Duration::from_secs(30));
+        assert_eq!(long.timeout().unwrap(), POLL_DEADLINE);
+        let short = PollBudget(Instant::now() + Duration::from_millis(500));
+        assert!(short.timeout().unwrap() <= Duration::from_millis(500));
+        let expired = PollBudget(Instant::now());
+        assert!(expired
+            .call("test", "noop", None)
+            .unwrap_err()
+            .contains("deadline"));
+        assert!(expired.uci_get("test").unwrap_err().contains("deadline"));
+    }
 
     #[test]
     fn parses_show_output_into_section_option_keys() {

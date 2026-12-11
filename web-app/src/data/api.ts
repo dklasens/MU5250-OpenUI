@@ -469,28 +469,35 @@ function mapWan6(d: Record<string, unknown>): Wan6Info {
   }
 }
 
-function mapClients(d: Record<string, unknown>): Client[] {
-  const clients = d.clients as Array<Record<string, unknown>> | undefined
-  if (clients) {
-    return clients.map((c) => ({
-      mac: c.mac as string,
-      ip: c.ip as string | undefined,
-      hostname: c.hostname as string | undefined,
-      medium: c.medium as Client['medium'],
-      medium_detail: c.medium_detail as Client['medium_detail'],
-      interface: c.interface as string | undefined,
-      wifi_band: c.wifi_band as string | undefined,
-      signal_dbm: c.signal_dbm as number | undefined,
-      tx_bitrate_mbps: c.tx_bitrate_mbps as number | undefined,
-      rx_bitrate_mbps: c.rx_bitrate_mbps as number | undefined,
-      expected_throughput_mbps: c.expected_throughput_mbps as number | undefined,
-      connected_secs: c.connected_secs as number | undefined,
-      wired_link_mbps: c.wired_link_mbps as number | undefined,
-    }))
+function mapClients(d: Record<string, unknown>): { clients: Client[]; missing: string[] } {
+  // Older agents provide DHCP leases only. Missing inventory is never proof of zero clients.
+  const legacy = !('clients' in d)
+  const rows = arr(legacy ? d.dhcp_leases : d.clients)
+  const missing = d.missing_sources === undefined ? [] : strList(d.missing_sources)
+  if (!rows || !missing || (missing.length > 0 && rows.length === 0)) {
+    throw new Error('Client inventory is unavailable')
   }
-  const leases = d.dhcp_leases as Array<{ macaddr: string; ipaddr: string; hostname: string }> | undefined
-  if (!leases) return []
-  return leases.map((l) => ({ mac: l.macaddr, ip: l.ipaddr, hostname: l.hostname }))
+  const clients = rows.map((row): Client => {
+    if (!isObj(row)) throw new Error('Invalid client record')
+    const mac = nonEmptyStr(legacy ? row.macaddr : row.mac)
+    if (!mac) throw new Error('Missing client address')
+    return {
+      mac,
+      ip: str(legacy ? row.ipaddr : row.ip),
+      hostname: str(row.hostname),
+      medium: str(row.medium) as Client['medium'],
+      medium_detail: str(row.medium_detail) as Client['medium_detail'],
+      interface: str(row.interface),
+      wifi_band: str(row.wifi_band),
+      signal_dbm: finiteNumber(row.signal_dbm),
+      tx_bitrate_mbps: nonNegative(row.tx_bitrate_mbps),
+      rx_bitrate_mbps: nonNegative(row.rx_bitrate_mbps),
+      expected_throughput_mbps: nonNegative(row.expected_throughput_mbps),
+      connected_secs: nonNegative(row.connected_secs),
+      wired_link_mbps: nonNegative(row.wired_link_mbps),
+    }
+  })
+  return { clients, missing }
 }
 
 function mapCpu(d: Record<string, unknown>): CpuInfo {

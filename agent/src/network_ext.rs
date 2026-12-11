@@ -32,7 +32,7 @@ pub type IwInfo = [(String, String); 2];
 #[derive(Default)]
 pub struct NetworkCache {
     stations: Cached<Arc<Stations>>,
-    clients: Cached<Value>,
+    clients: Cached<Result<Value, String>>,
     iw_info: Cached<IwInfo>,
     link_speed: Mutex<HashMap<String, (Instant, Option<u64>)>>,
 }
@@ -126,28 +126,41 @@ pub struct WifiStationInfo {
 /// Stations associated on each band, keyed by lower-case MAC.
 #[derive(Default)]
 pub struct Stations {
-    pub band_2g: HashMap<String, WifiStationInfo>,
-    pub band_5g: HashMap<String, WifiStationInfo>,
+    pub band_2g: Option<HashMap<String, WifiStationInfo>>,
+    pub band_5g: Option<HashMap<String, WifiStationInfo>>,
 }
 
 impl Stations {
-    /// One `iw <iface> station dump` per band. An unreadable band is empty.
+    /// A successful dump with no rows is distinct from an unreadable radio.
     fn read() -> Self {
-        let dump = |iface: &str| {
-            Command::new("iw")
+        let dump = |iface: &str, band: &str| {
+            let output = Command::new("iw")
                 .args([iface, "station", "dump"])
-                .bounded_output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                .unwrap_or_default()
+                .bounded_output_within(ubus::POLL_DEADLINE)
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let text = std::str::from_utf8(&output.stdout).ok()?;
+            let rows = parse_station_dump(text, band);
+            if (!text.trim().is_empty() && rows.is_empty())
+                || !rows.keys().all(|mac| is_unicast_mac(mac))
+            {
+                return None;
+            }
+            Some(rows)
         };
         Self {
-            band_2g: parse_station_dump(&dump("wlan0"), "2.4 GHz"),
-            band_5g: parse_station_dump(&dump("wlan2"), "5 GHz"),
+            band_2g: dump("wlan0", "2.4 GHz"),
+            band_5g: dump("wlan2", "5 GHz"),
         }
     }
 
     fn get(&self, mac: &str) -> Option<&WifiStationInfo> {
-        self.band_2g.get(mac).or_else(|| self.band_5g.get(mac))
+        self.band_2g
+            .as_ref()
+            .and_then(|s| s.get(mac))
+            .or_else(|| self.band_5g.as_ref()?.get(mac))
     }
 }
 
@@ -200,15 +213,15 @@ fn parse_station_dump(output: &str, band: &str) -> HashMap<String, WifiStationIn
     stations
 }
 
-fn bridge_port_by_mac() -> HashMap<String, String> {
-    let output = match Command::new("bridge")
+fn bridge_port_by_mac() -> Option<HashMap<String, String>> {
+    let output = Command::new("bridge")
         .args(["fdb", "show", "br", "br-lan"])
-        .bounded_output()
-    {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
-        Err(_) => return HashMap::new(),
-    };
-    parse_bridge_fdb(&output)
+        .bounded_output_within(ubus::POLL_DEADLINE)
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(parse_bridge_fdb(std::str::from_utf8(&output.stdout).ok()?))
 }
 
 fn parse_bridge_fdb(output: &str) -> HashMap<String, String> {
@@ -237,10 +250,11 @@ fn parse_bridge_fdb(output: &str) -> HashMap<String, String> {
     ports
 }
 
-fn arp_entries() -> Vec<(String, String)> {
+fn arp_entries() -> Option<Vec<(String, String)>> {
     std::fs::read_to_string("/proc/net/arp")
+        .ok()
+        .filter(|arp| arp.starts_with("IP address"))
         .map(|arp| parse_arp(&arp))
-        .unwrap_or_default()
 }
 
 fn parse_arp(arp: &str) -> Vec<(String, String)> {
@@ -326,8 +340,9 @@ fn assemble_clients(
 
     let mut all_macs: HashSet<&String> = HashSet::new();
     all_macs.extend(ip_by_mac.keys());
-    all_macs.extend(stations.band_2g.keys());
-    all_macs.extend(stations.band_5g.keys());
+    for band in [&stations.band_2g, &stations.band_5g].into_iter().flatten() {
+        all_macs.extend(band.keys());
+    }
     all_macs.extend(bridge_ports.keys());
     let mut sorted_macs: Vec<&String> = all_macs.into_iter().collect();
     sorted_macs.sort();
@@ -361,28 +376,67 @@ fn assemble_clients(
         .collect()
 }
 
-fn read_clients(net: &NetworkCache) -> Value {
+fn read_clients(net: &NetworkCache) -> Result<Value, String> {
     // Hostnames from DHCP leases. A failed read just leaves them unnamed.
     let hostname_by_mac = ubus::call_poll("luci-rpc", "getDHCPLeases", Some(r#"{"family":4}"#))
         .map(|dhcp| hostnames_from_leases(&dhcp))
         .unwrap_or_default();
     let stations = net.stations();
-    let clients = assemble_clients(
+    client_inventory(
         &hostname_by_mac,
         arp_entries(),
         &stations,
-        &bridge_port_by_mac(),
+        bridge_port_by_mac(),
         |iface| net.link_speed_mbps(iface),
+    )
+}
+
+fn client_inventory(
+    names: &HashMap<String, String>,
+    arp: Option<Vec<(String, String)>>,
+    stations: &Stations,
+    ports: Option<HashMap<String, String>>,
+    speed: impl FnMut(&str) -> Option<u64>,
+) -> Result<Value, String> {
+    let mut missing = Vec::new();
+    if stations.band_2g.is_none() {
+        missing.push("2.4 GHz Wi-Fi");
+    }
+    if stations.band_5g.is_none() {
+        missing.push("5 GHz Wi-Fi");
+    }
+    if arp.is_none() {
+        missing.push("ARP");
+    }
+    if ports.is_none() {
+        missing.push("bridge");
+    }
+    let clients = assemble_clients(
+        names,
+        arp.unwrap_or_default(),
+        stations,
+        &ports.unwrap_or_default(),
+        speed,
     );
-    Value::Array(clients)
+    // An inconclusive empty result must leave the browser's last good list intact.
+    if clients.is_empty() && !missing.is_empty() {
+        return Err(format!(
+            "Client discovery incomplete. Unavailable sources: {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(json!({"clients": clients, "missing_sources": missing}))
 }
 
 pub fn network_clients(state: &AppState) -> (u16, Value) {
-    let clients = state
+    match state
         .net
         .clients
-        .get_or_refresh(CLIENTS_TTL, || read_clients(&state.net));
-    (200, json!({"ok": true, "data": { "clients": clients }}))
+        .get_or_refresh(CLIENTS_TTL, || read_clients(&state.net))
+    {
+        Ok(data) => (200, json!({"ok": true, "data": data})),
+        Err(error) => (503, json!({"ok": false, "error": error})),
+    }
 }
 
 pub fn network_battery_ubus(_state: &AppState) -> (u16, Value) {
@@ -501,8 +555,8 @@ IP address       HW type     Flags       HW address            Mask     Device
     #[test]
     fn clients_join_sources_and_keep_their_shape() {
         let stations = Stations {
-            band_2g: HashMap::new(),
-            band_5g: parse_station_dump(STATION_DUMP, "5 GHz"),
+            band_2g: Some(HashMap::new()),
+            band_5g: Some(parse_station_dump(STATION_DUMP, "5 GHz")),
         };
         let hostnames = HashMap::from([("f2:11:22:33:44:55".to_string(), "laptop".to_string())]);
         let ports = HashMap::from([
@@ -556,19 +610,42 @@ IP address       HW type     Flags       HW address            Mask     Device
     }
 
     #[test]
+    fn clients_distinguish_partial_unavailable_and_empty() {
+        let read = |stations: &Stations, arp, ports| {
+            client_inventory(&HashMap::new(), arp, stations, ports, |_| None)
+        };
+        let mut stations = Stations::default();
+        assert!(read(&stations, None, None).is_err());
+        stations.band_2g = Some(HashMap::new());
+        assert!(read(&stations, Some(vec![]), Some(HashMap::new())).is_err());
+        let partial = read(
+            &stations,
+            Some(vec![("02:00:00:00:00:01".into(), "192.0.2.2".into())]),
+            Some(HashMap::new()),
+        )
+        .unwrap();
+        assert_eq!(partial["missing_sources"], json!(["5 GHz Wi-Fi"]));
+        assert_eq!(partial["clients"][0]["ip"], "192.0.2.2");
+        assert!(partial["clients"][0]["hostname"].is_null());
+        stations.band_5g = Some(HashMap::new());
+        let empty = read(&stations, Some(vec![]), Some(HashMap::new())).unwrap();
+        assert_eq!(empty, json!({"clients":[], "missing_sources":[]}));
+    }
+
+    #[test]
     fn station_dump_is_shared_until_a_wifi_change() {
         let net = NetworkCache::default();
         let reads = AtomicU32::new(0);
         let read = || {
             reads.fetch_add(1, Ordering::Relaxed);
             Stations {
-                band_2g: parse_station_dump(STATION_DUMP, "2.4 GHz"),
-                band_5g: HashMap::new(),
+                band_2g: Some(parse_station_dump(STATION_DUMP, "2.4 GHz")),
+                band_5g: Some(HashMap::new()),
             }
         };
         // Clients list and Wi-Fi status within one TTL: one `iw` pair.
-        assert_eq!(net.stations_with(read).band_2g.len(), 2);
-        assert_eq!(net.stations_with(read).band_2g.len(), 2);
+        assert_eq!(net.stations_with(read).band_2g.as_ref().unwrap().len(), 2);
+        assert_eq!(net.stations_with(read).band_2g.as_ref().unwrap().len(), 2);
         assert_eq!(reads.load(Ordering::Relaxed), 1);
         net.invalidate_wifi();
         net.stations_with(read);
@@ -579,17 +656,20 @@ IP address       HW type     Flags       HW address            Mask     Device
     fn mutations_invalidate_the_reads_they_change() {
         let net = NetworkCache::default();
         let ttl = Duration::from_secs(60);
-        net.clients.get_or_refresh(ttl, || json!(["before"]));
+        net.clients
+            .get_or_refresh(ttl, || Ok(json!(["before"])))
+            .unwrap();
         net.iw_info(|| [("1".into(), "20MHz".into()), ("36".into(), "80MHz".into())]);
         net.invalidate_lan();
         assert_eq!(
-            net.clients.get_or_refresh(ttl, || json!(["after lan"])),
-            json!(["after lan"])
+            net.clients.get_or_refresh(ttl, || Ok(json!(["after lan"]))),
+            Ok(json!(["after lan"]))
         );
         net.invalidate_wifi();
         assert_eq!(
-            net.clients.get_or_refresh(ttl, || json!(["after wifi"])),
-            json!(["after wifi"])
+            net.clients
+                .get_or_refresh(ttl, || Ok(json!(["after wifi"]))),
+            Ok(json!(["after wifi"]))
         );
         assert_eq!(
             net.iw_info(|| [

@@ -2,16 +2,19 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::at_cmd::AtPort;
 use crate::auth::{self, AuthState};
-use crate::cache::{Cached, Observed, Sample};
+use crate::cache::{Observed, Sample};
 use crate::charge_policy::ChargeLimitEnforcer;
 use crate::connection_logger::ConnectionLogger;
 use crate::signal_logger::SignalLogger;
 use crate::system::{self, CpuTracker, FirmwareInfo, ProcessTracker, SpeedTracker};
-use crate::ubus;
+use crate::ubus::{self, PollBudget};
+
+// Leave headroom for JSON encoding and transport under the 15 s browser timeout.
+const DASHBOARD_BUDGET: Duration = Duration::from_secs(10);
 
 // Per-source freshness for the dashboard batch. Every entry below costs a
 // fork+exec, so the client's poll rate is deliberately decoupled from the rate
@@ -36,7 +39,7 @@ pub struct DashboardCache {
     wan6: Observed<Value>,
     thermal: Observed<Value>,
     data_usage: Observed<Value>,
-    cycle_dates: Cached<(Option<String>, Option<String>)>,
+    cycle_dates: Observed<(Option<String>, Option<String>)>,
 }
 
 impl DashboardCache {
@@ -174,16 +177,16 @@ fn is_mobile_user_agent(user_agent: &str) -> bool {
 
 /// GET /api/device
 pub fn device(state: &AppState) -> (u16, Value) {
-    let mut data = device_json(state);
+    let mut data = device_json(state, PollBudget(Instant::now() + ubus::POLL_DEADLINE));
     data["auth"] = json!({"pin_enabled": state.auth.has_pin()});
     (200, json!({"ok": true, "data": data}))
 }
 
 /// Shared by `/api/device` and the dashboard batch. `kernel` is the raw
 /// `/proc/version`; `firmware` is the ZTE build, which is what users mean.
-fn device_json(state: &AppState) -> Value {
+fn device_json(state: &AppState, budget: PollBudget) -> Value {
     let info = system::read_device_info();
-    let firmware = state.firmware.get();
+    let firmware = state.firmware.get(budget);
     json!({
         "hostname": info.hostname,
         "uptime_secs": info.uptime_secs,
@@ -236,37 +239,52 @@ pub fn data_usage_reset_day_set(state: &AppState, body: &[u8]) -> (u16, Value) {
         "clearday": day,
     });
 
-    match ubus::call(
+    let budget = PollBudget(Instant::now() + Duration::from_secs(13));
+    let write = ubus::call(
         "zwrt_data",
         "set_wwandst_clearday",
         Some(&params.to_string()),
-    ) {
-        // We just changed the cycle, so the cached copies are wrong by definition.
-        Ok(_) => {
-            state.dash.data_usage.invalidate();
-            state.dash.cycle_dates.invalidate();
-            match read_data_usage_live(&state.dash, None) {
-                Ok(data) => (200, json!({"ok": true, "data": data})),
-                Err(e) => (503, json!({"ok": false, "error": e})),
-            }
+    );
+    // A timeout can occur after the write took effect. Invalidate in either case.
+    state.dash.data_usage.invalidate();
+    state.dash.cycle_dates.invalidate();
+    let result = write.and_then(|_| read_data_usage_live(&state.dash, None, budget));
+    reset_day_result(day, result)
+}
+
+fn reset_day_result(day: u64, result: Result<Value, String>) -> (u16, Value) {
+    match result {
+        Ok(data)
+            if data["reset_day"].as_u64() == Some(day)
+                && data["reset_enabled"].as_u64() == Some(1) =>
+        {
+            (200, json!({"ok": true, "data": data}))
         }
-        Err(e) => (503, json!({"ok": false, "error": e})),
+        _ => (
+            503,
+            json!({"ok": false, "error": "The router did not confirm the reset day and automatic reset. Refresh to check the current setting."}),
+        ),
     }
 }
 
 /// `stats` is a recent `get_wwandst` reply to reuse (the speed source issues
 /// the identical call every second); `None` reads it here.
-fn read_data_usage_live(cache: &DashboardCache, stats: Option<Value>) -> Result<Value, String> {
+fn read_data_usage_live(
+    cache: &DashboardCache,
+    stats: Option<Value>,
+    budget: PollBudget,
+) -> Result<Value, String> {
     let stats = match stats {
         Some(stats) => stats,
-        None => system::read_wwandst()?,
+        None => system::read_wwandst(budget)?,
     };
-    let clear = ubus::call_poll(
-        "zwrt_data",
-        "get_wwandst_clearday",
-        Some(r#"{"source_module":"web","cid":1,"type":4}"#),
-    )
-    .unwrap_or_else(|_| json!({}));
+    let clear = budget
+        .call(
+            "zwrt_data",
+            "get_wwandst_clearday",
+            Some(r#"{"source_module":"web","cid":1,"type":4}"#),
+        )
+        .unwrap_or_else(|_| json!({}));
 
     let section = "zwrt_data_commit.wwancid1dst";
 
@@ -284,19 +302,26 @@ fn read_data_usage_live(cache: &DashboardCache, stats: Option<Value>) -> Result<
         })
     };
 
-    let uci = |key: &str| ubus::uci_get(&format!("{section}.{key}")).ok();
+    let uci = |key: &str| budget.uci_get(&format!("{section}.{key}")).ok();
     let (reset_day, reset_enabled) =
         reset_config(&clear, || uci("clearday"), || uci("clearday_enable"));
 
     // These two are billing-cycle dates: they change once a month, but used to
     // cost two `uci get` forks on every dashboard poll.
-    let (clear_date_record, next_clear_date) =
-        cache.cycle_dates.get_or_refresh(CYCLE_DATE_TTL, || {
-            (
-                ubus::uci_get(&format!("{section}.clear_date_record")).ok(),
-                ubus::uci_get(&format!("{section}.clearday_date")).ok(),
-            )
-        });
+    let dates = cache.cycle_dates.read_until(CYCLE_DATE_TTL, budget.0, || {
+        let pair = (uci("clear_date_record"), uci("clearday_date"));
+        if Instant::now() >= budget.0 {
+            return Err("billing dates timed out".into());
+        }
+        Ok(pair)
+    });
+    if Instant::now() >= budget.0 {
+        return Err("data usage read deadline reached".into());
+    }
+    let (clear_date_record, next_clear_date) = dates
+        .value
+        .filter(|_| !dates.freshness.stale)
+        .unwrap_or_default();
 
     Ok(json!({
         "day": read_stat_period("day"),
@@ -385,30 +410,33 @@ pub fn system_kill_bloat(_state: &AppState, body: &[u8]) -> (u16, Value) {
 /// deadline (`ubus::POLL_DEADLINE`). A source that is mid-refresh in another
 /// request is served stale rather than waited on (see `cache::Observed`).
 pub fn dashboard(state: &AppState) -> (u16, Value) {
+    let budget = PollBudget(Instant::now() + DASHBOARD_BUDGET);
     let cache = &state.dash;
 
     // procfs / sysfs — no subprocess, read fresh every time. The firmware
     // identity inside `device_json` is read once and kept.
-    let device = device_json(state);
+    let device = device_json(state, budget);
     let battery = system::read_battery();
     let cpu_usage = state.cpu.sample();
     let meminfo = system::read_meminfo();
-    let speed = state.speed.sample();
+    let speed = state.speed.sample(budget);
 
     // Raw ubus passthroughs — the dashboard client maps these itself.
-    let signal = read_radio(&state.radio);
-    let wan = cache.wan.read(WAN_TTL, || {
-        ubus::call_poll("network.interface.zte_wan", "status", Some("{}"))
+    let signal = state
+        .radio
+        .read_until(SIGNAL_TTL, budget.0, || radio_info(budget));
+    let wan = cache.wan.read_until(WAN_TTL, budget.0, || {
+        budget.call("network.interface.zte_wan", "status", Some("{}"))
     });
-    let wan6 = cache.wan6.read(WAN6_TTL, || {
-        ubus::call_poll("network.interface.zte_wan6", "status", Some("{}"))
+    let wan6 = cache.wan6.read_until(WAN6_TTL, budget.0, || {
+        budget.call("network.interface.zte_wan6", "status", Some("{}"))
     });
-    let thermal = cache.thermal.read(THERMAL_TTL, || {
-        ubus::call_poll("zwrt_bsp.thermal", "get_cpu_temp", Some("{}"))
+    let thermal = cache.thermal.read_until(THERMAL_TTL, budget.0, || {
+        budget.call("zwrt_bsp.thermal", "get_cpu_temp", Some("{}"))
     });
     // `speed` above has just refreshed `get_wwandst` (1 s TTL); reuse it.
-    let data_usage = cache.data_usage.read(DATA_USAGE_TTL, || {
-        read_data_usage_live(cache, state.speed.recent_wwandst(WWANDST_SHARE_AGE))
+    let data_usage = cache.data_usage.read_until(DATA_USAGE_TTL, budget.0, || {
+        read_data_usage_live(cache, state.speed.recent_wwandst(WWANDST_SHARE_AGE), budget)
     });
 
     let mut result = serde_json::Map::new();
@@ -444,13 +472,37 @@ pub fn dashboard(state: &AppState) -> (u16, Value) {
 
 pub fn read_radio(source: &Observed<Value>) -> Sample<Value> {
     source.read(SIGNAL_TTL, || {
-        ubus::call_poll("zte_nwinfo_api", "nwinfo_get_netinfo", Some("{}"))
+        radio_info(PollBudget(Instant::now() + ubus::POLL_DEADLINE))
     })
+}
+
+fn radio_info(budget: PollBudget) -> Result<Value, String> {
+    budget.call("zte_nwinfo_api", "nwinfo_get_netinfo", Some("{}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_day_requires_both_fields_to_match() {
+        for result in [
+            Ok(json!({"reset_day":16,"reset_enabled":1})),
+            Ok(json!({"reset_day":20,"reset_enabled":0})),
+            Ok(json!({"reset_day":20})),
+            Ok(json!({"reset_enabled":1})),
+            Err("unavailable".to_string()),
+        ] {
+            let (status, reply) = reset_day_result(20, result);
+            assert_eq!(status, 503);
+            assert_eq!(reply["ok"], false);
+        }
+        let data = json!({"reset_day":20,"reset_enabled":1});
+        assert_eq!(
+            reset_day_result(20, Ok(data.clone())),
+            (200, json!({"ok":true,"data":data}))
+        );
+    }
 
     fn none() -> Option<String> {
         None

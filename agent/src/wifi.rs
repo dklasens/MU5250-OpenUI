@@ -208,11 +208,14 @@ pub fn wifi_status(state: &AppState) -> (u16, Value) {
 
     // Client counts, from the station dump the client list also uses.
     let stations = state.net.stations();
-    let c2g = stations.band_2g.len() as u64;
-    let c5g = stations.band_5g.len() as u64;
+    let c2g = stations.band_2g.as_ref().map(|rows| rows.len());
+    let c5g = stations.band_5g.as_ref().map(|rows| rows.len());
     result.insert("clients_2g".into(), json!(c2g));
     result.insert("clients_5g".into(), json!(c5g));
-    result.insert("clients_total".into(), json!(c2g + c5g));
+    result.insert(
+        "clients_total".into(),
+        json!(c2g.zip(c5g).map(|(a, b)| a + b)),
+    );
 
     // Guest WiFi summary
     result.insert(

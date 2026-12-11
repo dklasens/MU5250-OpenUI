@@ -12,6 +12,7 @@ import re
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('mock_agent', ROOT / 'web-app/tools/mock_agent.py')
@@ -305,6 +306,11 @@ class UsageReadBack(MockCase):
         dashboard = self.data('GET', '/api/dashboard')['data_usage']
         self.assertEqual((dashboard['reset_day'], dashboard['reset_enabled']), (5, 1))
         self.assertEqual(dashboard['next_clear_date'], usage['next_clear_date'])
+
+    def test_inconsistent_reset_day_readback_is_unconfirmed(self):
+        for reply in ({}, {"reset_enabled": 0, "reset_day": 5}, {"reset_enabled": 1, "reset_day": 16}):
+            with patch.object(mock, 'data_usage_payload', return_value=reply):
+                self.assertIn('did not confirm', self.error('PUT', '/api/data-usage/reset-day', {'reset_day': 5}, expect=503))
 
     def test_reset_day_validation(self):
         for body in ({'reset_day': 0}, {'reset_day': 32}, {'reset_day': '5'}, {'reset_day': 5.5}, {}):

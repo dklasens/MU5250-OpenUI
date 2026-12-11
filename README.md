@@ -150,6 +150,9 @@ zte-script-ng.js      community-vetted reference of safe ubus calls
 
 | Doc | Contents |
 |---|---|
+| [v2.6–v2.8 rollout plan](docs/ROADMAP.md) | Proposed features, release criteria and rollback checks |
+| [v2.5 readiness review](docs/BASELINE-v2.5.md) | Agent and dashboard findings, test results and hardware limits |
+| [v2.5.1 release notes](docs/releases/v2.5.1.md) | Reliability fixes and validation before v2.6 |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | unlock, install, harden, update, post-FOTA recovery |
 | [installer/README.md](installer/README.md) | desktop installer, offline bundles, recovery and platform requirements |
 | [docs/releases/v2.5.md](docs/releases/v2.5.md) | v2.5 changes: SIM Management, agent resilience, cell-lock state, validation and limitations |

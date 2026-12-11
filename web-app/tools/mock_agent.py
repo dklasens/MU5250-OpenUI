@@ -454,6 +454,7 @@ def dashboard_batch():
 
 def clients():
     return {
+        "missing_sources": [],
         "clients": [
             {"mac": "00:00:5E:00:53:01", "ip": "192.168.0.101", "hostname": "macbook-pro",
              "medium": "wifi", "medium_detail": "wifi_5ghz", "wifi_band": "5 GHz",
@@ -1135,7 +1136,10 @@ def put_reset_day(body):
     usage["reset_enabled"] = 1  # the agent's setter always sends enable: 1
     # The billing cycle moves; the record of the last actual clear does not.
     usage["next_clear_date"] = cycle_dates(day)[1]
-    return data_usage_payload()
+    observed = data_usage_payload()
+    if observed.get("reset_day") != day or observed.get("reset_enabled") != 1:
+        raise ApiError(503, "The router did not confirm the reset day and automatic reset. Refresh to check the current setting.")
+    return observed
 
 
 # ── Router: DNS, LAN (router.rs) ─────────────────────────────────────────────

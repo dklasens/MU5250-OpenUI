@@ -6,7 +6,6 @@ import { formatBytes, formatCounterTime } from '../../format'
 import { IDownload, IUpload } from '../../icons'
 import type { UsagePeriod } from '../../types'
 import { Button, Field, Input } from '../../ui/controls'
-import { toast, toastError } from '../../ui/feedback'
 import { Card, InlineStatus, Skeleton, Unavailable } from '../../ui/primitives'
 import { cycleView, parseResetDay, resetDayCopy } from './usageView'
 
@@ -59,7 +58,10 @@ export default function DataTab() {
   const [fieldError, setFieldError] = useState<string | undefined>()
   const [busy, setBusy] = useState(false)
 
+  const [unconfirmed, setUnconfirmed] = useState<string | null>(null)
+
   function openEditor() {
+    setUnconfirmed(null)
     if (editing) {
       setEditing(false)
       return
@@ -78,19 +80,21 @@ export default function DataTab() {
       return
     }
     setFieldError(undefined)
-    const copy = resetDayCopy(cycleView(usage).state)
+    setUnconfirmed(null)
     setBusy(true)
     try {
       // The reply is the full usage payload read back after the change (it also turns automatic
       // reset on), so it is authoritative: publish it, then re-read the heartbeat.
       const next = await api.dataUsageResetDaySet(parsed.day)
+      if (next.reset_day !== parsed.day || next.reset_enabled !== true) {
+        throw new Error('The router returned a different or unknown reset setting.')
+      }
       home.mutate({ ...home.data, usage: next })
       home.refresh()
       setEditing(false)
-      if (copy.turnsOn) toast(`Reset day saved as day ${parsed.day}. Automatic reset is now on.`)
     } catch (e) {
       // Keep the editor and the draft so the user can retry.
-      toastError(e, 'Failed to set reset day')
+      setUnconfirmed(e instanceof Error ? e.message : 'The router did not confirm this change.')
     } finally {
       setBusy(false)
     }
@@ -139,7 +143,7 @@ export default function DataTab() {
       <Card
         title="Current cycle"
         action={
-          <Button size="sm" variant="ghost" onClick={openEditor} aria-expanded={editing}>
+          <Button size="sm" variant="ghost" onClick={openEditor} disabled={busy} aria-expanded={editing}>
             Set reset day
           </Button>
         }
@@ -163,6 +167,7 @@ export default function DataTab() {
                     min={1}
                     max={31}
                     step={1}
+                    disabled={busy}
                     value={resetDay}
                     onChange={(e) => setResetDay(e.target.value)}
                     aria-describedby={ids.describedBy}
@@ -179,6 +184,15 @@ export default function DataTab() {
                 Cancel
               </Button>
             </div>
+            {unconfirmed && (
+              <InlineStatus
+                className="w-full"
+                kind="warn"
+                action={{ label: 'Refresh usage', onClick: home.refresh, loading: home.refreshing }}
+              >
+                Save unconfirmed. {unconfirmed} Check the reported setting before saving again.
+              </InlineStatus>
+            )}
           </form>
         )}
 
